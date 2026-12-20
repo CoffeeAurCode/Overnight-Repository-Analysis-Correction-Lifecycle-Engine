@@ -1,0 +1,28 @@
+{
+  "name": "oracle-maintenance",
+  "version": "0.1.0",
+  "description": "O.R.A.C.L.E: Overnight Repository Analysis Correction Lifecycle Engine. Bounded, verifiable code maintenance while developers are offline.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "oracle": "./bin/oracle.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "check": "npm run typecheck && npm test",
+    "oracle": "node bin/oracle.mjs"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.5.0",
+    "@sonar/scan": "5.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

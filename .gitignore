@@ -1,0 +1,29 @@
+# Secrets: never commit. This repo is public.
+.env
+.env.*
+!.env.example
+
+# Node / TypeScript
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
+
+# SonarScanner working directory (holds report-task.txt; wiped before each analysis)
+.scannerwork/
+
+# Omega local stores (run stores, subagent sessions, mailboxes, built docs)
+.omega/
+
+# O.R.A.C.L.E run output (evidence, logs, worktrees): kept out of the source repo
+runs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Your own run configuration (copy oracle.config.example.json); stays local
+oracle.config.json
