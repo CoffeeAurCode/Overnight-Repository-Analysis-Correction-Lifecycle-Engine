@@ -30,7 +30,7 @@ import { chooseTier, nextRepairNotBefore, pacingSeconds, recordTierOutcome } fro
 import type { TirionRunSummary } from "../repair/tirion.ts";
 import { componentPath, type SonarIssue, type SonarRule } from "../sonar/client.ts";
 import type { ScanResult } from "../sonar/scanner.ts";
-import { toJson, type JsonValue } from "../util/json.ts";
+import { isObject, toJson, type JsonValue } from "../util/json.ts";
 import { checkDiff } from "../verify/scope.ts";
 import { newlyFailing, type TestRun } from "../verify/tests.ts";
 import { renderPrBody, renderPrVerdictComment } from "../report/pr.ts";
@@ -61,6 +61,34 @@ function persist(run: RunContext): void {
   saveState(run.statePath, run.state);
 }
 
+/**
+ * Observability: wraps each step's handler so the evidence log gets a `step.started` line when it
+ * begins and a `step.finished` line with its duration (on the run's clock) when it ends. A step
+ * replayed from the journal runs no handler, so it gets neither: the receipt records the replay.
+ */
+function instrument(run: RunContext, scope: string, labels: Record<string, JsonValue>, steps: OmegaDurableTaskStepDefinition[]): OmegaDurableTaskStepDefinition[] {
+  return steps.map((step) => {
+    const handler = step.handler;
+    if (!handler) return step;
+    return {
+      ...step,
+      handler: async (ctx: OmegaDurableTaskStepHandlerContext) => {
+        const started = run.ports.now().getTime();
+        run.ledger.append("step.started", { scope, step: step.stepId, ...labels });
+        try {
+          const out = await handler(ctx);
+          const skipped = isObject(out.result) && out.result.skipped === true ? String(out.result.reason ?? "skipped") : undefined;
+          run.ledger.append("step.finished", { scope, step: step.stepId, ok: true, durationMs: run.ports.now().getTime() - started, ...(skipped ? { skipped } : {}), ...labels });
+          return out;
+        } catch (error) {
+          run.ledger.append("step.finished", { scope, step: step.stepId, ok: false, durationMs: run.ports.now().getTime() - started, error: (error as Error).message.slice(0, 500), ...labels });
+          throw error;
+        }
+      }
+    };
+  });
+}
+
 /** Runs `fn` while writing a heartbeat to the evidence log every heartbeatSeconds. */
 async function withHeartbeat<T>(run: RunContext, activity: string, fn: () => Promise<T>): Promise<T> {
   const started = run.ports.now().getTime();
@@ -80,7 +108,6 @@ async function waitUntil(run: RunContext, until: Date, reason: string): Promise<
   const deadline = new Date(run.state.deadline);
   const target = until < deadline ? until : deadline;
   run.ledger.append("wait.started", { until: target.toISOString(), reason });
-  run.print(`waiting until ${target.toISOString()}: ${reason}`);
   while (!run.stop.requested) {
     const left = target.getTime() - run.ports.now().getTime();
     if (left <= 0) break;
@@ -201,7 +228,7 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       }
     }
   ];
-  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: useEpoch, steps, journal, claimLeaseMs: CLAIM_LEASE_MS });
+  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: useEpoch, steps: instrument(run, "setup", { epoch: useEpoch }, steps), journal, claimLeaseMs: CLAIM_LEASE_MS });
   for (const step of receipt.steps) {
     run.ledger.append("setup.step", { epoch: useEpoch, step: step.stepId, status: step.status, replayed: step.replayed, ...(step.error ? { error: step.error } : {}) });
   }
@@ -639,7 +666,7 @@ async function runAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
   const receipt = await runOmegaDurableTaskEpoch({
     taskId: `repair:${a.item.issueKey}`,
     epochId: a.attempt.epochId,
-    steps: attemptSteps(run, a),
+    steps: instrument(run, "attempt", { issue: a.item.issueKey, attempt: a.attempt.n }, attemptSteps(run, a)),
     journal,
     claimLeaseMs: CLAIM_LEASE_MS,
     ...(takeOver.length > 0 ? { takeOverStepIds: takeOver } : {}),
@@ -788,7 +815,6 @@ export async function repairLoop(run: RunContext, journal: FileOmegaDurableTaskJ
         state.lastRepairStartAt = attempt.startedAt;
         persist(run);
         run.ledger.append("attempt.started", { issue: key, rule: item.rule, file: item.file, attempt: n, countedAttempt: counted + 1, maxAttempts: task.maxAttempts, tier: tier.name, model: tier.model, branch: attempt.branch });
-        run.print(`[${key}] attempt ${n} on ${tier.name}: ${item.rule} in ${item.file}`);
       }
 
       const previous: PreviousAttempt[] = item.attempts
@@ -827,7 +853,6 @@ export async function repairLoop(run: RunContext, journal: FileOmegaDurableTaskJ
           else state.lastRepairStartAt = pacingBefore;
         }
         run.ledger.append("attempt.finished", { issue: key, attempt: attempt.n, verdict: decision.verdict, failed: decision.failed, unchecked: decision.unchecked, reasons: decision.reasons, pr: attempt.pr ? toJson(attempt.pr) : null });
-        run.print(`[${key}] attempt ${attempt.n}: ${decision.verdict}${decision.reasons.length ? `: ${decision.reasons.join("; ")}` : ""}`);
         if (decision.verdict === "accept") {
           item.status = "verified";
           item.finalReasons = decision.reasons;

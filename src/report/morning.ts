@@ -5,6 +5,7 @@
 // Every entry links to its evidence, and the report ends with the evidence log's integrity check.
 
 import type { LedgerVerification } from "../evidence/ledger.ts";
+import type { RunMetrics } from "../observe/metrics.ts";
 import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
 
 export interface ReportInput {
@@ -13,7 +14,10 @@ export interface ReportInput {
   ledgerPath: string;
   sonarHost: string;
   generatedAt: string;
+  metrics?: RunMetrics;
 }
+
+const minutes = (ms: number) => `${(ms / 60_000).toFixed(1)} min`;
 
 interface Model {
   verified: IssueRecord[];
@@ -130,6 +134,22 @@ export function renderMarkdown(input: ReportInput): string {
   for (const t of tierUsage(state)) L.push(`| ${t.name} | ${t.requests} | ${t.repairs} | ${t.status} |`);
   L.push("");
 
+  if (input.metrics) {
+    const m = input.metrics;
+    L.push("## Run metrics", "");
+    L.push(`${m.attempts} repair attempts · waited ${minutes(m.waitedMs)} in ${m.waits} waits (pacing and model limits) · ${m.heartbeats} heartbeats · ${m.events} events.`, "");
+    if (m.tiers.length > 0) {
+      L.push("| Tier | Tirion runs | Model requests | Input tokens | Cached input | Output tokens | Limit hits |", "|---|---|---|---|---|---|---|");
+      for (const t of m.tiers) L.push(`| ${t.tier} | ${t.runs} | ${t.modelRequests} | ${t.inputTokens.toLocaleString("en")} | ${t.cachedInputTokens.toLocaleString("en")} | ${t.outputTokens.toLocaleString("en")} | ${t.limitHits} |`);
+      L.push("");
+    }
+    if (m.steps.length > 0) {
+      L.push("| Step | Runs | Total time | Longest | Failed |", "|---|---|---|---|---|");
+      for (const st of m.steps) L.push(`| ${st.step} | ${st.count} | ${minutes(st.totalMs)} | ${minutes(st.maxMs)} | ${st.failures} |`);
+      L.push("");
+    }
+  }
+
   L.push("## Evidence and integrity", "");
   L.push(`- **Evidence log:** \`${input.ledgerPath}\`: ${ledger.entries} events, hash chain **${ledger.ok ? "intact" : "BROKEN"}**${ledger.ok ? "" : `: ${ledger.errors.slice(0, 3).join("; ")}`}`);
   L.push(`- **First and last event:** ${ledger.firstAt ?? "?"} → ${ledger.lastAt ?? "?"} (${duration(ledger.spanSeconds)} of continuous logging)`);
@@ -160,6 +180,14 @@ function attemptLine(a: AttemptRecord): string {
 }
 
 // ------------------------------------------------------------------------------------------ HTML
+
+function renderMetricsHtml(m: RunMetrics): string {
+  const tiers = m.tiers.map((t) => `<tr><td>${esc(t.tier)}</td><td>${t.runs}</td><td>${t.modelRequests}</td><td>${t.inputTokens.toLocaleString("en")}</td><td>${t.cachedInputTokens.toLocaleString("en")}</td><td>${t.outputTokens.toLocaleString("en")}</td><td>${t.limitHits}</td></tr>`).join("");
+  const steps = m.steps.map((s) => `<tr><td>${esc(s.step)}</td><td>${s.count}</td><td>${minutes(s.totalMs)}</td><td>${minutes(s.maxMs)}</td><td>${s.failures}</td></tr>`).join("");
+  return `<h2>Run metrics</h2><p class="meta">${m.attempts} repair attempts · waited ${minutes(m.waitedMs)} in ${m.waits} waits · ${m.heartbeats} heartbeats · ${m.events} events</p>
+${tiers ? `<table><thead><tr><th>Tier</th><th>Tirion runs</th><th>Model requests</th><th>Input tokens</th><th>Cached input</th><th>Output tokens</th><th>Limit hits</th></tr></thead><tbody>${tiers}</tbody></table>` : ""}
+${steps ? `<h3>Where the time went</h3><table><thead><tr><th>Step</th><th>Runs</th><th>Total</th><th>Longest</th><th>Failed</th></tr></thead><tbody>${steps}</tbody></table>` : ""}`;
+}
 
 const esc = (text: unknown) => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const link = (href: string, text: string) => `<a href="${esc(href)}">${esc(text)}</a>`;
@@ -233,6 +261,7 @@ ${state.baseline ? `<p class="meta" style="margin-top:14px">Baseline ${code(stat
 <h3>Not reached</h3>${notReached ? `<ul>${notReached}</ul>` : '<p class="empty">None.</p>'}
 <h3>Deferred as out of bounds</h3>${deferred ? `<table><thead><tr><th>Rule</th><th>Where</th><th>Why deferred</th></tr></thead><tbody>${deferred}</tbody></table>` : '<p class="empty">None.</p>'}
 <h2>Model usage</h2><table><thead><tr><th>Tier</th><th>Model requests</th><th>Repair runs</th><th>Status at the end</th></tr></thead><tbody>${tiers}</tbody></table>
+${input.metrics ? renderMetricsHtml(input.metrics) : ""}
 <h2>Evidence and integrity</h2><ul class="integrity">
 <li>Evidence log ${code(input.ledgerPath)}: ${ledger.entries} events, hash chain <strong>${ledger.ok ? "intact" : "BROKEN"}</strong>${ledger.ok ? "" : `: ${esc(ledger.errors.slice(0, 3).join("; "))}`}</li>
 <li>First and last event: ${esc(ledger.firstAt ?? "?")} → ${esc(ledger.lastAt ?? "?")} (${duration(ledger.spanSeconds)} of continuous logging)</li>

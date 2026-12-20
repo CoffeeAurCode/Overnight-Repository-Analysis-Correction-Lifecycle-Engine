@@ -2,12 +2,14 @@
 // (Ctrl+C or a STOP file in the run folder) and resume after a crash.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import type { OracleConfig } from "../config.ts";
 import { prRepoOf } from "../config.ts";
-import { Ledger, Redactor, verifyLedger } from "../evidence/ledger.ts";
+import { Ledger, Redactor, verifyLedger, type LedgerEntry } from "../evidence/ledger.ts";
+import { computeMetrics } from "../observe/metrics.ts";
+import { RunObserver } from "../observe/observer.ts";
 import { ghStatus, repoVisibility } from "../github.ts";
 import { gitVersion } from "../git.ts";
 import { initialProviderState, reconcileProviderState } from "../repair/providers.ts";
@@ -91,6 +93,8 @@ export interface StartOptions {
   skipPreflight?: boolean;
   /** Install SIGINT/SIGTERM handlers (off in tests). */
   handleSignals?: boolean;
+  /** Live console lines (default: stdout; null for silence) and whether heartbeats are echoed. */
+  observe?: { console?: ((line: string) => void) | null; verbose?: boolean };
 }
 
 export async function startRun(options: StartOptions): Promise<{ runDir: string; state: RunState; reportPath: string }> {
@@ -132,9 +136,20 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     };
   }
   const statePath = join(runDir, "state.json");
-  const ledger = Ledger.open(join(runDir, "events.jsonl"), {
+  const eventsPath = join(runDir, "events.jsonl");
+  const observer = new RunObserver({
+    runDir,
+    runId: state.runId,
+    heartbeatSeconds: config.run.heartbeatSeconds,
+    getState: () => state,
+    ...(options.observe?.console !== undefined ? { console: options.observe.console } : {}),
+    ...(options.observe?.verbose ? { verboseConsole: true } : {})
+  });
+  if (existsSync(eventsPath)) observer.replay(readEvents(eventsPath));
+  const ledger = Ledger.open(eventsPath, {
     runId: state.runId,
     redactor: Redactor.fromEnv(["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]),
+    onAppend: observer.onEvent,
     ...(options.ports ? { now: options.ports.now } : {})
   });
   const awake = options.handleSignals === false ? { method: "not requested", release() {} } : keepAwake();
@@ -242,11 +257,26 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   return { runDir, state, reportPath };
 }
 
+/** Every complete, parseable line of an evidence log (a torn last line is skipped). */
+export function readEvents(path: string): LedgerEntry[] {
+  const out: LedgerEntry[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line) as LedgerEntry);
+    } catch {
+      // an incomplete line from a crash; Ledger.open quarantines it
+    }
+  }
+  return out;
+}
+
 /** Writes report.md and report.html from the state and the verified evidence log. */
 export function writeReport(config: OracleConfig, runDir: string, state: RunState): string {
   const ledgerPath = join(runDir, "events.jsonl");
   const verification = existsSync(ledgerPath) ? verifyLedger(ledgerPath) : { ok: false, entries: 0, headHash: "", spanSeconds: 0, writers: [], errors: ["no evidence log"] };
-  const input = { state, ledger: verification, ledgerPath, sonarHost: config.sonar.hostUrl, generatedAt: new Date().toISOString() };
+  const metrics = existsSync(ledgerPath) ? computeMetrics(readEvents(ledgerPath)) : undefined;
+  const input = { state, ledger: verification, ledgerPath, sonarHost: config.sonar.hostUrl, generatedAt: new Date().toISOString(), ...(metrics ? { metrics } : {}) };
   const md = join(runDir, "report.md");
   writeFileSync(md, renderMarkdown(input), "utf8");
   writeFileSync(join(runDir, "report.html"), renderHtml(input), "utf8");

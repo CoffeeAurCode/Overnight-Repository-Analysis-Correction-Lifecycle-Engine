@@ -17,7 +17,7 @@ test("a whole run: verified, rejected after retry, provider switch, deferral, ho
   const repo = createRepo(dir);
   const config = worldConfig(dir, repo);
   const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["break", "break"], "ISSUE-C": ["quota", "fix"] });
-  const { runDir, state, reportPath } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined });
+  const { runDir, state, reportPath } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
 
   const status = Object.fromEntries(Object.values(state.issues).map((i) => [i.issueKey, i.status]));
   assert.deepEqual(status, { "ISSUE-A": "verified", "ISSUE-B": "rejected", "ISSUE-C": "verified" });
@@ -74,6 +74,19 @@ test("a whole run: verified, rejected after retry, provider switch, deferral, ho
   assert.ok(existsSync(join(runDir, "report.html")));
   assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /<span>2<\/span>verified fixes/);
 
+  // Observability: live status, live page, per-step timings, and metrics in the report.
+  const live = JSON.parse(readFileSync(join(runDir, "status.json"), "utf8"));
+  assert.equal(live.phase, "finished");
+  assert.deepEqual(live.counts, { verified: 2, rejected: 1 });
+  assert.ok(live.metrics.steps.some((s: { step: string; count: number }) => s.step === "repair" && s.count === 5));
+  assert.equal(live.metrics.tiers.find((t: { tier: string }) => t.tier === "pro").limitHits, 1);
+  assert.match(live.recent.at(-1), /run finished: every queued issue was handled/);
+  assert.ok(existsSync(join(runDir, "live.html")));
+  const stepEvents = log.filter((e) => e.type === "step.started" || e.type === "step.finished");
+  assert.ok(stepEvents.length > 40, "every executed step is logged when it starts and when it ends");
+  assert.ok(log.filter((e) => e.type === "step.finished").every((e) => typeof e.data.durationMs === "number"));
+  assert.match(md, /## Run metrics[\s\S]*\| pro \| 4 \| [\s\S]*\| repair \| 5 \|/);
+
   // The PR description carries the evidence.
   const body = readFileSync(join(a.evidenceDir, "pr-body.md"), "utf8");
   assert.match(body, /Tirion's own account \(recorded, \*\*not\*\* used to decide\)/);
@@ -104,7 +117,10 @@ test("killed mid-repair with SIGKILL, the run resumes from Omega's journal witho
   // Resume in this process, an hour later, with a repairer that works.
   const repo = createRepo(dir);
   const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["fix"], "ISSUE-C": ["fix"] }, "2026-12-20T23:00:00.000Z");
-  const { state } = await startRun({ config: worldConfig(dir, repo), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined });
+  const lines: string[] = [];
+  const { state } = await startRun({ config: worldConfig(dir, repo), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined, observe: { console: (l) => lines.push(l) } });
+  assert.ok(lines.some((l) => /run resumed/.test(l)), "the console shows the resume");
+  assert.ok(lines.some((l) => /ISSUE-A attempt 1: interrupted/.test(l)));
 
   const a = state.issues["ISSUE-A"]!;
   assert.equal(a.attempts[0]!.counted, false);

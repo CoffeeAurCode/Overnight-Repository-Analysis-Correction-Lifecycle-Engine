@@ -1,19 +1,23 @@
 // The `oracle` command.
 
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ConfigError, loadConfig } from "./config.ts";
 import { verifyLedger } from "./evidence/ledger.ts";
 import { duration } from "./report/morning.ts";
-import { ORACLE_VERSION, preflight, startRun, writeReport } from "./run/driver.ts";
+import { ORACLE_VERSION, preflight, readEvents, startRun, writeReport } from "./run/driver.ts";
+import { clockOf, describeEvent } from "./observe/describe.ts";
+import { renderStatusText, type LiveStatus } from "./observe/observer.ts";
 import { loadState } from "./run/state.ts";
 
 const HELP = `O.R.A.C.L.E ${ORACLE_VERSION}: Overnight Repository Analysis Correction Lifecycle Engine
 
 Usage:
   oracle doctor   [--config <file>]          check everything a run needs, spending nothing
-  oracle run      [--config <file>]          start a run (discover, repair, verify, decide, report)
+  oracle run      [--config <file>] [--verbose]  start a run (discover, repair, verify, decide, report)
   oracle resume   <run folder> [--config ..]  continue a run that crashed or was stopped hard
+  oracle status   <run folder>               what a run is doing right now (also: <run folder>/live.html)
+  oracle watch    <run folder> [--verbose]   follow a run's events live, from another terminal
   oracle stop     <run folder>               ask a running run to finish its current step and report
   oracle report   <run folder> [--config ..]  rewrite report.md / report.html from the run's records
   oracle verify-log <run folder | events.jsonl>  recompute the evidence log's hash chain
@@ -25,8 +29,30 @@ function option(args: string[], name: string): string | undefined {
   return at >= 0 ? args[at + 1] : undefined;
 }
 
+const VALUE_FLAGS = new Set(["--config"]);
 function positional(args: string[]): string[] {
-  return args.filter((arg, i) => !arg.startsWith("--") && !args[i - 1]?.startsWith("--"));
+  return args.filter((arg, i) => !arg.startsWith("--") && !VALUE_FLAGS.has(args[i - 1] ?? ""));
+}
+
+/** Prints a run's events as they are written, until the run finishes (or Ctrl+C). */
+async function watch(dir: string, verbose: boolean): Promise<number> {
+  const file = join(dir, "events.jsonl");
+  let printed = 0;
+  for (;;) {
+    if (existsSync(file)) {
+      const entries = readEvents(file);
+      for (const entry of entries.slice(printed)) {
+        const line = describeEvent(entry, { heartbeats: verbose });
+        if (line) console.log(`${clockOf(entry.at)}  ${line}`);
+        if (entry.type === "run.finished") {
+          console.log(`report: ${join(dir, "report.md")}`);
+          return 0;
+        }
+      }
+      printed = entries.length;
+    }
+    await new Promise((done) => setTimeout(done, 1000));
+  }
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -39,14 +65,26 @@ export async function main(argv: string[]): Promise<number> {
         for (const c of checks) console.log(`${c.ok ? "ok  " : c.fatal ? "FAIL" : "warn"} ${c.name}: ${c.detail}`);
         return checks.some((c) => !c.ok && c.fatal) ? 1 : 0;
       }
+      case "status": {
+        const dir = positional(rest)[0];
+        const file = dir ? join(dir, "status.json") : "";
+        if (!dir || !existsSync(file)) throw new ConfigError("oracle status needs a run folder that has a status.json");
+        console.log(renderStatusText(JSON.parse(readFileSync(file, "utf8")) as LiveStatus));
+        return 0;
+      }
+      case "watch": {
+        const dir = positional(rest)[0];
+        if (!dir) throw new ConfigError("oracle watch needs a run folder");
+        return await watch(resolve(dir), rest.includes("--verbose"));
+      }
       case "run": {
-        const { state } = await startRun({ config: loadConfig(configPath) });
+        const { state } = await startRun({ config: loadConfig(configPath), observe: { verbose: rest.includes("--verbose") } });
         return state.stopReason?.startsWith("preflight failed") ? 1 : 0;
       }
       case "resume": {
         const dir = positional(rest)[0];
         if (!dir) throw new ConfigError("oracle resume needs the run folder");
-        await startRun({ config: loadConfig(configPath), resumeDir: resolve(dir) });
+        await startRun({ config: loadConfig(configPath), resumeDir: resolve(dir), observe: { verbose: rest.includes("--verbose") } });
         return 0;
       }
       case "stop": {
