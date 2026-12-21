@@ -82,10 +82,10 @@ export function renderMarkdown(input: ReportInput): string {
   L.push(`| ⚠️ Needs human review | **${m.escalated.length}** |`);
   L.push(`| ⏳ Not reached | **${m.notReached.length}** |`);
   L.push(`| ⏭️ Deferred as out of bounds | **${state.deferred.length}** |`);
-  if (state.baseline) {
-    L.push(`| Baseline | \`${state.baseline.sha.slice(0, 12)}\` "${state.baseline.subject}" · ${state.baseline.openIssues} open issues · gate ${state.baseline.gate ?? "?"} · analysis \`${state.baseline.analysisId ?? "?"}\` |`);
-    const t = state.baseline.tests;
-    if (t) L.push(`| Baseline tests | ${!t.configured ? "not configured" : !t.ran ? `could not run (${t.error ?? "?"})` : `${t.total} tests, ${t.failing} already failing`} |`);
+  for (const b of state.baselines ?? []) {
+    L.push(`| Baseline ${b.epoch} | \`${b.sha.slice(0, 12)}\` "${b.subject}" · pinned ${b.pinnedAt} · ${b.openIssues} open issues${b.epoch !== "baseline-1" ? ` (${b.newIssues} new)` : ""} · analysis \`${b.analysisId ?? "?"}\` |`);
+    const t = b.tests;
+    if (t) L.push(`| Tests at ${b.epoch} | ${!t.configured ? "not configured" : !t.ran ? `could not run (${t.error ?? "?"})` : `${t.total} tests × ${t.runs} runs, ${t.failing} known failing${t.flaky ? ` (${t.flaky} flaky)` : ""}`} |`);
   }
   L.push(`| PRs opened in | \`${state.target.prRepo}\` |`, "");
 
@@ -116,7 +116,11 @@ export function renderMarkdown(input: ReportInput): string {
   if (m.escalated.length === 0) L.push("_None._", "");
   for (const item of m.escalated) {
     const pr = openPr(item);
-    L.push(`- **${item.rule}** in \`${item.file}${item.line ? `:${item.line}` : ""}\`: ${item.finalReasons.join("; ")}${pr ? ` · draft PR ${pr.url}` : ""} · [issue](${item.issueUrl})`);
+    L.push(`#### ${item.rule}: ${item.message}`, "");
+    L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})${pr ? ` · draft PR ${pr.url}` : ""}`);
+    L.push(`- **Why a person is needed:** ${item.finalReasons.join("; ")}`);
+    for (const a of item.attempts) L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)} · ${evidenceLine(a)} · patch \`${a.evidenceDir}/repair.patch\``);
+    L.push("");
   }
   L.push("", "### Not reached", "");
   if (m.notReached.length === 0) L.push("_None._", "");
@@ -165,8 +169,14 @@ function evidenceLine(a: AttemptRecord): string {
   const e = a.evidence;
   const parts: string[] = [];
   if (e?.tests) parts.push(!e.tests.configured ? "tests not configured" : !e.tests.ran ? "tests could not run" : `tests ${e.tests.total} run, ${e.tests.newlyFailing.length} newly failing`);
-  if (e?.branchScan) parts.push(`branch analysis gate ${e.branchScan.gate ?? "?"}, ${e.branchScan.newIssues.length} new issues`);
-  if (e?.pr) parts.push(`PR analysis \`${a.prAnalysisId ?? "?"}\` gate ${e.pr.gate ?? "?"}, ${e.pr.newIssues.length} new issues, target fixed: ${e.pr.targetFixed}`);
+  if (e?.diff) parts.push(`diff +${e.diff.added} −${e.diff.removed}${e.diff.violations.length ? `, ${e.diff.violations.length} bound(s) broken` : ""}`);
+  if (e?.sonar) {
+    parts.push(
+      e.sonar.ok
+        ? `SonarQube \`${a.verifyAnalysisId?.slice(0, 8) ?? "?"}\` vs baseline \`${a.verifyBaselineAnalysisId?.slice(0, 8) ?? "?"}\`: target ${e.sonar.target ? `${e.sonar.target.before}→${e.sonar.target.after}` : String(e.sonar.targetFixed)}, ${e.sonar.newIssues.length} new issues`
+        : `SonarQube analysis failed: ${e.sonar.error ?? "?"}`
+    );
+  }
   if (a.tirion) parts.push(`Tirion ${a.tirion.outcome}${a.tirion.providerRequests !== undefined ? `, ${a.tirion.providerRequests} model requests` : ""}${a.tirion.sessionId ? `, session \`${a.tirion.sessionId}\`` : ""}`);
   return parts.join(" · ") || "none recorded";
 }
@@ -226,7 +236,7 @@ export function renderHtml(input: ReportInput): string {
   const escalated = m.escalated
     .map((item) => {
       const pr = openPr(item);
-      return `<li><strong>${esc(item.rule)}</strong> in ${where(item)}: ${esc(item.finalReasons.join("; "))}${pr ? ` · draft ${link(pr.url, `PR #${pr.number}`)}` : ""} · ${link(item.issueUrl, "issue")}</li>`;
+      return `<li><strong>${esc(item.rule)}</strong> in ${where(item)}: ${esc(item.finalReasons.join("; "))}${pr ? ` · draft ${link(pr.url, `PR #${pr.number}`)}` : ""} · ${link(item.issueUrl, "issue")}<ol>${item.attempts.map((a) => `<li>${esc(a.tier ?? "")}${a.counted ? "" : " (not counted)"}: ${esc(attemptLine(a))} · ${esc(evidenceLine(a).replace(/`/g, ""))}</li>`).join("")}</ol></li>`;
     })
     .join("");
   const notReached = m.notReached.map((item) => `<li><strong>${esc(item.rule)}</strong> in ${where(item)} (score ${item.score}): ${esc(item.finalReasons.join("; ") || "not started")}</li>`).join("");
@@ -253,7 +263,7 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;border-bottom:1p
 <h1>O.R.A.C.L.E morning report</h1>
 <p class="meta">${code(state.target.repo)} · run ${code(state.runId)} · ${esc(state.startedAt)} → ${esc(ended)} (${duration((Date.parse(ended) - Date.parse(state.startedAt)) / 1000)})${state.stopReason ? ` · stopped because ${esc(state.stopReason)}` : ""}</p>
 <div class="stats">${stat(m.verified.length, "verified fixes", "ok")}${stat(m.failed.length, "failed or rejected", "bad")}${stat(m.escalated.length, "need human review", "warn")}${stat(m.notReached.length, "not reached", "")}${stat(state.deferred.length, "deferred (out of bounds)", "")}</div>
-${state.baseline ? `<p class="meta" style="margin-top:14px">Baseline ${code(state.baseline.sha.slice(0, 12))} “${esc(state.baseline.subject)}” · ${state.baseline.openIssues} open issues · gate ${esc(state.baseline.gate ?? "?")} · analysis ${code(state.baseline.analysisId ?? "?")} · PRs in ${code(state.target.prRepo)}</p>` : ""}
+${(state.baselines ?? []).map((b) => `<p class="meta" style="margin:6px 0 0">${esc(b.epoch)}: ${code(b.sha.slice(0, 12))} “${esc(b.subject)}” · pinned ${esc(b.pinnedAt)} · ${b.openIssues} open issues${b.epoch !== "baseline-1" ? ` (${b.newIssues} new)` : ""}${b.tests?.ran ? ` · ${b.tests.total} tests × ${b.tests.runs}, ${b.tests.failing} known failing` : ""}</p>`).join("")}<p class="meta">PRs in ${code(state.target.prRepo)}</p>
 <h2>1. Verified fixes</h2>${verified || '<p class="empty">None this run.</p>'}
 <h2>2. Failed or rejected repairs</h2>${failed || '<p class="empty">None this run.</p>'}
 <h2>3. Unresolved work</h2>

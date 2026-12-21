@@ -6,4 +6,4 @@ import { createRepo, makeWorld, worldConfig } from "./world.ts";
 const dir = process.argv[2]!;
 const repo = createRepo(dir);
 const world = makeWorld({ "ISSUE-A": ["hang"] });
-await startRun({ config: worldConfig(dir, repo), ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined });
+await startRun({ config: worldConfig(dir, repo), ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });

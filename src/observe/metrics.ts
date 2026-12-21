@@ -46,7 +46,7 @@ export function computeMetrics(entries: readonly Pick<LedgerEntry, "type" | "dat
   let heartbeats = 0;
   for (const e of entries) {
     const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.type === "step.finished") {
+    if (e.type === "step.finished" && !d.skipped) {
       const key = String(d.step);
       let st = steps.get(key);
       if (!st) steps.set(key, (st = { step: key, count: 0, totalMs: 0, maxMs: 0, failures: 0 }));

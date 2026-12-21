@@ -72,6 +72,8 @@ export function tirionArgs(request: TirionRunRequest, config: OracleConfig["tiri
 
 const QUOTA_PATTERN = /rate[ _-]?limit|usage[ _-]?limit|quota|\b429\b|too many requests|limit (?:reached|exceeded)|resource[ _-]?exhausted|out of credits|insufficient[ _-]?(?:balance|credits?)|overloaded/i;
 
+const STREAM_FAILURE_PATTERN = /provider stream failed|stopped before it answered|reconnect attempts/i;
+
 /** Maps Tirion's exit code and result record to one outcome. The exit-code contract is in `tirion --help`. */
 export function classifyTirion(exitCode: number | null, result: Record<string, unknown> | undefined, stderr: string, timedOut: boolean): { outcome: TirionOutcomeKind; detail?: string } {
   const classification = typeof result?.exit_classification === "string" ? result.exit_classification : undefined;
@@ -89,10 +91,16 @@ export function classifyTirion(exitCode: number | null, result: Record<string, u
     return withDetail("config_error");
   }
   if (classification === "structured_output_invalid") return withDetail("invalid_output");
+  // The provider connection died mid-turn (seen with claude_code when a tool call ran for minutes):
+  // an outage, not a failed repair (run 1, 2026-12-20).
+  if (STREAM_FAILURE_PATTERN.test(text)) return withDetail("provider_unavailable");
   if (exitCode === 75 || classification === "connection_lost") return QUOTA_PATTERN.test(text) ? withDetail("quota") : withDetail("provider_unavailable");
   if (classification === "budget_cap" || QUOTA_PATTERN.test(text)) return withDetail("quota");
   if (classification === "permission_fail") return withDetail("permission_denied");
   if (reason === "step_limit") return withDetail("step_limit");
+  // Tirion's own completion check gave up (e.g. a suite with pre-existing failures it cannot make
+  // green). Whatever it changed is still verified independently.
+  if (reason === "recovery_exhausted" || classification === "incomplete") return withDetail("incomplete");
   if (timedOut || exitCode === 143 || exitCode === 130 || classification === "cancelled") return withDetail("timeout");
   if (exitCode === 2 || exitCode === 3) return withDetail("config_error");
   if (exitCode === null) return { outcome: "failed", detail: detail ?? "tirion could not be started" };

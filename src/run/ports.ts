@@ -30,8 +30,11 @@ export interface Ports {
     rule(key: string): Promise<SonarRule | undefined>;
     issueUrl(projectKey: string, issueKey: string, scope?: { branch?: string; pullRequest?: string }): string;
     analysisUrl(projectKey: string, scope?: { branch?: string; pullRequest?: string }): string;
+    /** Creates the public verification project if it does not exist. */
+    ensureProject(key: string, name: string): Promise<{ created: boolean }>;
   };
-  scan(request: Omit<ScanRequest, "token" | "hostUrl" | "organization" | "projectKey" | "timeoutSec">): Promise<ScanResult>;
+  /** Analyses a checkout; `projectKey` defaults to the target's project. */
+  scan(request: Omit<ScanRequest, "token" | "hostUrl" | "organization" | "projectKey" | "timeoutSec"> & { projectKey?: string }): Promise<ScanResult>;
   tests(options: TestCommandOptions): Promise<TestRun>;
   tirion(request: TirionRunRequest): Promise<TirionRunSummary>;
   github: {
@@ -75,7 +78,8 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
         }
       },
       issueUrl: (projectKey, issueKey, scope) => client.issueUrl(projectKey, issueKey, scope),
-      analysisUrl: (projectKey, scope) => client.analysisUrl(projectKey, scope)
+      analysisUrl: (projectKey, scope) => client.analysisUrl(projectKey, scope),
+      ensureProject: (key, name) => client.ensureProject(key, name)
     },
     scan: (request) =>
       runScan(
@@ -84,7 +88,7 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
           token,
           hostUrl: config.sonar.hostUrl,
           organization: config.sonar.organization,
-          projectKey: config.sonar.projectKey,
+          projectKey: request.projectKey ?? config.sonar.projectKey,
           timeoutSec: config.sonar.analysisTimeoutSec
         },
         client

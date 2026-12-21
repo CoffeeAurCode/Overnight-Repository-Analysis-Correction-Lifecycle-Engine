@@ -16,7 +16,7 @@ export interface FileCoverage {
 }
 
 export interface RankFactors {
-  /** Worst impact severity weight (INFO 1 .. BLOCKER 5) times the software-quality weight. */
+  /** Worst impact severity weight (INFO 1 .. BLOCKER 5) times the software-quality weight (times the new-code boost for fresh issues). */
   impact: number;
   /** How well a repair can be checked: test coverage of the file(s) in scope. */
   verifiability: number;
@@ -67,7 +67,8 @@ export function scopeFilesOf(issue: SonarIssue, projectKey: string): string[] {
 export function prioritise(
   issues: readonly SonarIssue[],
   config: Pick<OracleConfig, "selection" | "tests" | "sonar">,
-  coverage: ReadonlyMap<string, FileCoverage> | undefined
+  coverage: ReadonlyMap<string, FileCoverage> | undefined,
+  now: Date = new Date()
 ): { ranked: RankedIssue[]; deferred: DeferredIssue[] } {
   const sel = config.selection;
   const ranked: RankedIssue[] = [];
@@ -103,14 +104,21 @@ export function prioritise(
       defer("its data path runs through test code, which repairs may not modify");
       continue;
     }
+    const notes: string[] = [];
     const effort = effortMinutes(issue.effort);
     if (effort > sel.maxEffortMinutes) {
       defer(`Sonar estimates ${issue.effort} of work (limit ${sel.maxEffortMinutes} min)`);
       continue;
     }
 
-    const notes: string[] = [];
-    const impact = SEVERITY_WEIGHT[worst.severity]! * Math.max(...impacts.map((i) => QUALITY_WEIGHT[i.softwareQuality] ?? 1));
+    let impact = SEVERITY_WEIGHT[worst.severity]! * Math.max(...impacts.map((i) => QUALITY_WEIGHT[i.softwareQuality] ?? 1));
+    // New code first: an issue SonarQube dates to a recent commit is most likely a fresh regression,
+    // the cheapest moment to fix it.
+    const created = issue.creationDate ? Date.parse(issue.creationDate) : NaN;
+    if (sel.newCodeDays > 0 && !Number.isNaN(created) && now.getTime() - created <= sel.newCodeDays * 86_400_000) {
+      impact *= sel.newCodeBoost;
+      notes.push(`new code: introduced ${issue.creationDate!.slice(0, 16).replace("T", " ")} UTC (impact ×${sel.newCodeBoost})`);
+    }
 
     let verifiability: number;
     if (!coverage) {

@@ -52,8 +52,12 @@ export interface OracleConfig {
     properties: Record<string, string>;
     /** Seconds to wait for the server to process an analysis. */
     analysisTimeoutSec: number;
-    /** Scan the repair branch locally before any push (rejected repairs then never leave the machine). */
-    preScanBranch: boolean;
+    /**
+     * Public project the baseline and every repair are analysed into, as its main branch, so they can
+     * be compared on any plan (the Free plan has no branch data). Created if missing. Default
+     * "<projectKey>_oracle_verify".
+     */
+    verifyProjectKey: string;
   };
   tests: {
     /**
@@ -67,6 +71,11 @@ export interface OracleConfig {
     coverageProperty?: string;
     /** Path globs (simple * and **) of test files a repair may not modify or delete. */
     protectedPaths: string[];
+    /**
+     * Run the suite this many times on the baseline: a test that fails in ANY of them counts as a
+     * known (possibly flaky) failure and is never blamed on a repair.
+     */
+    baselineRuns: number;
   };
   run: {
     /** The run ends when this much time has passed (it never pads: it can end earlier when the work runs out). */
@@ -79,6 +88,11 @@ export interface OracleConfig {
     minSecondsBetweenRepairs: number;
     /** Write a heartbeat event at least this often while waiting, in seconds. */
     heartbeatSeconds: number;
+    /**
+     * Re-fetch the base branch this often (minutes) and, when it has new commits, analyse the new
+     * commit and add its issues to the queue. 0 = one baseline for the whole run.
+     */
+    resyncMinutes: number;
     /** Where runs/<runId>/ folders, clones and worktrees go. */
     workDir: string;
   };
@@ -94,6 +108,10 @@ export interface OracleConfig {
     maxChangedLines: number;
     includeRules: string[];
     excludeRules: string[];
+    /** Issues SonarQube dates within this many days before the analysis count as new code. */
+    newCodeDays: number;
+    /** Multiplier on the impact of new-code issues, so fresh regressions are repaired first. */
+    newCodeBoost: number;
   };
   tirion: {
     /** Path of the tirion executable; default "tirion" from PATH. */
@@ -130,13 +148,13 @@ type DeepPartial<T> = { [K in keyof T]?: T[K] extends (infer U)[] ? U[] : T[K] e
 export type OracleConfigInput = DeepPartial<Omit<OracleConfig, "baseDir">>;
 
 export function defaultConfig(baseDir: string): Omit<OracleConfig, "target" | "sonar"> & {
-  sonar: Omit<OracleConfig["sonar"], "projectKey" | "organization"> & { organization?: string };
+  sonar: Omit<OracleConfig["sonar"], "projectKey" | "organization" | "verifyProjectKey"> & { organization?: string };
 } {
   return {
     baseDir,
-    sonar: { hostUrl: "https://sonarcloud.io", properties: {}, analysisTimeoutSec: 600, preScanBranch: true },
-    tests: { command: [], timeoutSec: 900, protectedPaths: ["**/test_*.py", "**/*_test.py", "**/tests/**", "**/test/**", "**/conftest.py"] },
-    run: { durationHours: 6, maxRepairs: 12, maxAttemptsPerIssue: 2, minSecondsBetweenRepairs: 0, heartbeatSeconds: 300, workDir: "runs" },
+    sonar: { hostUrl: "https://sonarcloud.io", properties: {}, analysisTimeoutSec: 600 },
+    tests: { command: [], timeoutSec: 900, protectedPaths: ["**/test_*.py", "**/*_test.py", "**/tests/**", "**/test/**", "**/conftest.py"], baselineRuns: 2 },
+    run: { durationHours: 6, maxRepairs: 30, maxAttemptsPerIssue: 2, minSecondsBetweenRepairs: 0, heartbeatSeconds: 300, resyncMinutes: 20, workDir: "runs" },
     selection: {
       qualities: ["SECURITY", "RELIABILITY", "MAINTAINABILITY"],
       minSeverity: "LOW",
@@ -144,7 +162,9 @@ export function defaultConfig(baseDir: string): Omit<OracleConfig, "target" | "s
       maxFilesPerRepair: 3,
       maxChangedLines: 80,
       includeRules: [],
-      excludeRules: []
+      excludeRules: [],
+      newCodeDays: 3,
+      newCodeBoost: 2
     },
     tirion: {
       binary: "tirion",
@@ -155,7 +175,7 @@ export function defaultConfig(baseDir: string): Omit<OracleConfig, "target" | "s
       providers: DEFAULT_PROVIDERS,
       hiddenEnv: ["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]
     },
-    github: { draftPrs: true, labels: ["oracle"] }
+    github: { draftPrs: false, labels: ["oracle"] }
   };
 }
 
@@ -181,13 +201,14 @@ export function resolveConfig(input: unknown, baseDir: string, env: NodeJS.Proce
       projectKey: str(i.sonar?.projectKey, "sonar.projectKey"),
       properties: { ...(i.sonar?.properties as Record<string, string> | undefined) },
       analysisTimeoutSec: i.sonar?.analysisTimeoutSec ?? d.sonar.analysisTimeoutSec,
-      preScanBranch: i.sonar?.preScanBranch ?? d.sonar.preScanBranch
+      verifyProjectKey: i.sonar?.verifyProjectKey ?? `${String(i.sonar?.projectKey ?? "")}_oracle_verify`
     },
     tests: {
       command: i.tests?.command ?? d.tests.command,
       timeoutSec: i.tests?.timeoutSec ?? d.tests.timeoutSec,
       ...(i.tests?.coverageProperty ? { coverageProperty: i.tests.coverageProperty } : {}),
-      protectedPaths: i.tests?.protectedPaths ?? d.tests.protectedPaths
+      protectedPaths: i.tests?.protectedPaths ?? d.tests.protectedPaths,
+      baselineRuns: i.tests?.baselineRuns ?? d.tests.baselineRuns
     },
     run: { ...d.run, ...i.run, workDir: resolve(baseDir, i.run?.workDir ?? d.run.workDir) },
     selection: { ...d.selection, ...i.selection } as OracleConfig["selection"],
@@ -215,6 +236,11 @@ function validate(c: OracleConfig): void {
   if (c.target.prRepo && !repoPattern.test(c.target.prRepo)) problems.push(`target.prRepo must be "owner/name"`);
   if (!/^https?:\/\//.test(c.sonar.hostUrl)) problems.push("sonar.hostUrl must be an http(s) URL");
   if (!/^[A-Za-z0-9_.:-]{1,400}$/.test(c.sonar.projectKey)) problems.push("sonar.projectKey has characters SonarQube does not allow");
+  if (!/^[A-Za-z0-9_.:-]{1,400}$/.test(c.sonar.verifyProjectKey)) problems.push("sonar.verifyProjectKey has characters SonarQube does not allow");
+  if (c.sonar.verifyProjectKey === c.sonar.projectKey) problems.push("sonar.verifyProjectKey must differ from sonar.projectKey (repairs must never be analysed as the real main branch)");
+  if (!(Number.isInteger(c.tests.baselineRuns) && c.tests.baselineRuns >= 1)) problems.push("tests.baselineRuns must be a whole number >= 1");
+  if (!(c.run.resyncMinutes >= 0)) problems.push("run.resyncMinutes must be 0 (off) or positive");
+  if (!(c.selection.newCodeDays >= 0) || !(c.selection.newCodeBoost >= 1)) problems.push("selection.newCodeDays must be >= 0 and selection.newCodeBoost >= 1");
   if (!Array.isArray(c.tests.command) || c.tests.command.some((part) => typeof part !== "string")) problems.push("tests.command must be an array of strings");
   const positive: [string, number][] = [
     ["run.durationHours", c.run.durationHours],

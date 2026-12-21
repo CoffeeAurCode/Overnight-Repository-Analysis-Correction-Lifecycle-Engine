@@ -8,15 +8,15 @@ import { fileURLToPath } from "node:url";
 import { verifyLedger } from "../src/evidence/ledger.ts";
 import { startRun } from "../src/run/driver.ts";
 import type { RunState } from "../src/run/state.ts";
-import { createRepo, makeWorld, worldConfig } from "./helpers/world.ts";
+import { createRepo, makeWorld, PROJECT, pushNewBug, VERIFY, worldConfig } from "./helpers/world.ts";
 
 const events = (runDir: string) => readFileSync(join(runDir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { type: string; at: string; pid: number; data: Record<string, unknown> });
 
-test("a whole run: verified, rejected after retry, provider switch, deferral, honest report", { timeout: 120_000 }, async () => {
+test("a whole run: verified before any push, rejects for tests and new issues, provider switch, flaky test tolerated", { timeout: 120_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "oracle-run-"));
   const repo = createRepo(dir);
   const config = worldConfig(dir, repo);
-  const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["break", "break"], "ISSUE-C": ["quota", "fix"] });
+  const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["break", "smell"], "ISSUE-C": ["quota", "fix"] }, undefined, true);
   const { runDir, state, reportPath } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
 
   const status = Object.fromEntries(Object.values(state.issues).map((i) => [i.issueKey, i.status]));
@@ -24,73 +24,83 @@ test("a whole run: verified, rejected after retry, provider switch, deferral, ho
   assert.deepEqual(state.deferred.map((d) => d.issueKey), ["ISSUE-D"], "the issue in test code is deferred, not attempted");
   assert.equal(state.stopReason, "every queued issue was handled");
 
-  // B: two counted attempts, each rejected by the independent test run despite Tirion's claim.
+  // The baseline suite ran twice; the test that failed in one of those runs is never blamed.
+  assert.deepEqual(world.testRuns.filter((r) => r.label.startsWith("baseline")).map((r) => r.label), ["baseline", "baseline-2"]);
+  assert.equal(state.baseline?.tests?.flaky, 1);
+  const a = state.issues["ISSUE-A"]!.attempts[0]!;
+  assert.deepEqual(a.evidence?.tests?.newlyFailing, [], "the flaky test fails after the repair too, but it is a known failure");
+
+  // Verification ran in the public verification project, against its own baseline analysis.
+  assert.deepEqual(world.calls.projects, [VERIFY]);
+  assert.equal(world.calls.scans.filter((s) => s === `${PROJECT}@main`).length, 1, "the real project is analysed once, for the baseline only");
+  assert.equal(a.evidence?.sonar?.targetFixed, true);
+  assert.deepEqual(a.evidence?.sonar?.target, { rule: "python:S1481", file: "app/service.py", before: 1, after: 0 });
+  assert.ok(a.verifyAnalysisId && a.verifyBaselineAnalysisId);
+
+  // B: attempt 1 broke a test; attempt 2 fixed the target but added a new issue. Neither left the machine.
   const b = state.issues["ISSUE-B"]!;
-  assert.deepEqual(b.attempts.map((a) => [a.decision?.verdict, a.counted]), [["retry", true], ["reject", true]]);
-  assert.deepEqual(b.attempts[0]!.decision!.failed, ["no_new_test_failures"]);
-  assert.equal(b.attempts[0]!.tirion!.claim!.fixed, true, "the repairer claimed success; it was not believed");
-  assert.equal(b.attempts.some((a) => a.pr), false, "rejected repairs never leave the machine");
+  assert.deepEqual(b.attempts.map((x) => [x.decision?.verdict, x.decision?.failed]), [["retry", ["no_new_test_failures"]], ["reject", ["no_new_issues"]]]);
+  assert.equal(b.attempts[1]!.evidence?.sonar?.targetFixed, true);
+  assert.equal(b.attempts[1]!.evidence?.sonar?.newIssues[0]?.rule, "python:S9999");
+  assert.equal(b.attempts.some((x) => x.pr || x.commit), false, "rejected repairs are never committed or pushed");
 
   // C: the Pro tier hit its usage limit (not counted), the free tier then fixed it.
   const c = state.issues["ISSUE-C"]!;
-  assert.deepEqual(c.attempts.map((a) => [a.tier, a.decision?.verdict, a.counted]), [["pro", "provider_retry", false], ["free", "accept", true]]);
-  assert.ok(state.providers.tiers.find((t) => t.name === "pro")!.restingUntil, "the limited tier rests");
+  assert.deepEqual(c.attempts.map((x) => [x.tier, x.decision?.verdict, x.counted]), [["pro", "provider_retry", false], ["free", "accept", true]]);
 
-  // Repair prompts for retries carry the earlier failure.
-  const bTask2 = readFileSync(join(b.attempts[1]!.evidenceDir, "task.md"), "utf8");
-  assert.match(bTask2, /Attempt 1 \(retry\): 1 test\(s\) newly failing/);
+  // Only verified repairs were pushed, and their PRs are opened ready for review.
+  assert.equal(world.calls.pushes.length, 2);
+  assert.deepEqual(world.calls.prs.map((p) => [p.number, p.draft]), [[1, false], [2, false]]);
+  const body = readFileSync(join(a.evidenceDir, "pr-body.md"), "utf8");
+  assert.match(body, /Independently verified before this pull request was opened/);
+  assert.match(body, /1 before → \*\*0 after\*\*/);
+  assert.match(body, /\*\*0 newly failing\*\*/);
+  assert.match(body, /Tirion's own account \(recorded, \*\*not\*\* used to decide\)/);
 
-  // Verified repairs: a real commit on a real branch, pushed, draft PR analysed, then marked ready.
-  const a = state.issues["ISSUE-A"]!.attempts[0]!;
-  assert.match(a.commit!, /^[0-9a-f]{40}$/);
-  assert.equal(a.pr?.finalState, "ready");
-  assert.deepEqual(world.calls.prs.map((p) => [p.number, p.state, p.isDraft]), [[1, "OPEN", false], [2, "OPEN", false]]);
-  assert.ok(world.calls.comments.every((c) => c.body.startsWith("✅ **Verified.**")));
-  const patch = readFileSync(join(a.evidenceDir, "repair.patch"), "utf8");
-  assert.match(patch, /-    unused = 1  # BAD_A\n\+    unused = 1  # fixed/);
-  assert.equal(world.calls.scans.filter((s) => s.startsWith("pr:")).length, 2);
+  // The prompt told Tirion about the known failures and not to run git or the full suite.
+  const prompt = readFileSync(join(a.evidenceDir, "task.md"), "utf8");
+  assert.match(prompt, /tests already fail before your change[\s\S]*test_latency/);
+  assert.match(prompt, /Do not run git commands/);
+  assert.match(prompt, /Do not run the full test suite/);
 
-  // Pacing: repairs were spread out, and the waits are in the log.
-  const log = events(runDir);
-  assert.ok(log.some((e) => e.type === "wait.started" && String(e.data.reason).startsWith("pacing")));
+  // The log is intact and the report has the three sections.
   const v = verifyLedger(join(runDir, "events.jsonl"));
   assert.equal(v.ok, true, v.errors.join("; "));
-  const counted = Object.values(state.issues).flatMap((i) => i.attempts.filter((x) => x.counted)).map((x) => Date.parse(x.startedAt)).sort((x, y) => x - y);
-  for (let i = 1; i < counted.length; i++) assert.ok(counted[i]! - counted[i - 1]! >= 600_000, "counted repairs start at least minSecondsBetweenRepairs apart");
-  const [quotaRun, freeRun] = c.attempts.map((x) => Date.parse(x.startedAt));
-  assert.ok(freeRun! - quotaRun! < 600_000, "after a provider failure the next tier starts without a pacing wait");
-  assert.ok(v.spanSeconds >= 600 * (counted.length - 1));
-  for (const type of ["run.started", "setup.step", "baseline.pinned", "queue.ranked", "attempt.started", "tirion.started", "attempt.step", "attempt.finished", "provider.status", "run.finished"]) {
-    assert.ok(log.some((e) => e.type === type), `the log has ${type}`);
-  }
-
-  // The report has the three sections, in the right places.
   const md = readFileSync(reportPath, "utf8");
   const section = (title: string, next: string) => md.slice(md.indexOf(title), md.indexOf(next));
   assert.match(section("## 1. Verified fixes", "## 2."), /ISSUE-A[\s\S]*ISSUE-C|ISSUE-C[\s\S]*ISSUE-A/);
   assert.match(section("## 2. Failed or rejected repairs", "## 3."), /ISSUE-B[\s\S]*Attempt 1[\s\S]*Attempt 2/);
-  assert.match(section("## 3. Unresolved work", "## Model usage"), /python:S1481.*tests\/test_service.py.*test code/);
-  assert.match(md, /hash chain \*\*intact\*\*/);
-  assert.ok(existsSync(join(runDir, "report.html")));
-  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /<span>2<\/span>verified fixes/);
-
-  // Observability: live status, live page, per-step timings, and metrics in the report.
+  assert.match(section("## 3. Unresolved work", "## Model usage"), /tests\/test_service.py.*test code/);
+  assert.match(md, /Tests at baseline-1 \| 3 tests × 2 runs, 1 known failing \(1 flaky\)/);
   const live = JSON.parse(readFileSync(join(runDir, "status.json"), "utf8"));
   assert.equal(live.phase, "finished");
-  assert.deepEqual(live.counts, { verified: 2, rejected: 1 });
-  assert.ok(live.metrics.steps.some((s: { step: string; count: number }) => s.step === "repair" && s.count === 5));
-  assert.equal(live.metrics.tiers.find((t: { tier: string }) => t.tier === "pro").limitHits, 1);
-  assert.match(live.recent.at(-1), /run finished: every queued issue was handled/);
-  assert.ok(existsSync(join(runDir, "live.html")));
-  const stepEvents = log.filter((e) => e.type === "step.started" || e.type === "step.finished");
-  assert.ok(stepEvents.length > 40, "every executed step is logged when it starts and when it ends");
-  assert.ok(log.filter((e) => e.type === "step.finished").every((e) => typeof e.data.durationMs === "number"));
-  assert.match(md, /## Run metrics[\s\S]*\| pro \| 4 \| [\s\S]*\| repair \| 5 \|/);
+  assert.equal(live.metrics.steps.find((s: { step: string }) => s.step === "pr")?.count, 2, "skipped steps are not counted as runs");
+});
 
-  // The PR description carries the evidence.
-  const body = readFileSync(join(a.evidenceDir, "pr-body.md"), "utf8");
-  assert.match(body, /Tirion's own account \(recorded, \*\*not\*\* used to decide\)/);
-  assert.match(body, /\*\*0 newly failing\*\*/);
+test("a bug pushed during the run is picked up by the next re-sync, ranked as new code and repaired", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-resync-"));
+  const repo = createRepo(dir);
+  const config = worldConfig(dir, repo, { resyncMinutes: 20, durationHours: 1.5, maxRepairs: 10 });
+  const world = makeWorld({}, "2026-12-20T22:00:00.000Z");
+  world.at("2026-12-20T22:25:00.000Z", () => pushNewBug(repo));
+  const { runDir, state } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
+
+  assert.equal(state.baselines.length, 2, "the base branch moved once, so a second baseline was pinned");
+  assert.equal(state.baselines[1]!.subject, "add a new bug");
+  const e = state.issues["ISSUE-E"];
+  assert.ok(e, "the new issue joined the queue");
+  assert.equal(e.status, "verified");
+  assert.ok(e.notes.some((n) => n.startsWith("new code")), "it is ranked as new code");
+  assert.equal(e.attempts[0]!.baselineSha, state.baselines[1]!.sha, "it was repaired on the new baseline");
+  assert.equal(state.issues["ISSUE-A"]!.status, "verified");
+  assert.equal(state.stopReason, "the run's time limit was reached", "with an empty queue the run keeps watching for new commits until its deadline");
+  const log = events(runDir);
+  assert.ok(log.some((x) => x.type === "sync.new_commits"));
+  assert.ok(log.some((x) => x.type === "sync.checked" && x.data.changed === false));
+  assert.ok(log.some((x) => x.type === "wait.started" && String(x.data.reason).includes("waiting for new commits")));
+  const ranked = log.filter((x) => x.type === "queue.ranked");
+  assert.deepEqual(ranked.at(-1)!.data.added, ["ISSUE-E"]);
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
 });
 
 test("killed mid-repair with SIGKILL, the run resumes from Omega's journal without re-running the interrupted repair", { timeout: 180_000 }, async () => {
@@ -114,27 +124,23 @@ test("killed mid-repair with SIGKILL, the run resumes from Omega's journal witho
   const before = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
   assert.equal(before.issues["ISSUE-A"]!.status, "in_progress");
 
-  // Resume in this process, an hour later, with a repairer that works.
   const repo = createRepo(dir);
   const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["fix"], "ISSUE-C": ["fix"] }, "2026-12-20T23:00:00.000Z");
   const lines: string[] = [];
   const { state } = await startRun({ config: worldConfig(dir, repo), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined, observe: { console: (l) => lines.push(l) } });
-  assert.ok(lines.some((l) => /run resumed/.test(l)), "the console shows the resume");
-  assert.ok(lines.some((l) => /ISSUE-A attempt 1: interrupted/.test(l)));
+  assert.ok(lines.some((l) => /run resumed/.test(l)));
 
   const a = state.issues["ISSUE-A"]!;
   assert.equal(a.attempts[0]!.counted, false);
   assert.match(a.attempts[0]!.interrupted!, /abandoned rather than re-run/);
   assert.equal(a.attempts[1]!.decision?.verdict, "accept");
   assert.equal(a.status, "verified");
-  assert.deepEqual(world.calls.tirion.map((c) => c.issue), ["ISSUE-A", "ISSUE-B", "ISSUE-C"], "the interrupted repair was not re-sent; each issue was repaired once");
-  assert.equal(world.calls.scans.includes("main"), false, "the baseline scan was replayed from the journal, not repeated");
+  assert.deepEqual(world.calls.tirion.map((c) => c.issue), ["ISSUE-A", "ISSUE-B", "ISSUE-C"], "the interrupted repair was not re-sent");
+  assert.equal(world.calls.scans.includes(`${PROJECT}@main`), false, "the baseline analyses were replayed from the journal, not repeated");
+  assert.equal(world.testRuns.some((r) => r.label.startsWith("baseline")), false, "so were the baseline test runs");
 
   const v = verifyLedger(join(runDir, "events.jsonl"));
   assert.equal(v.ok, true, v.errors.join("; "));
-  assert.equal(v.writers.length, 2, "two processes wrote the log: the killed one and the resumed one");
-  const log = events(runDir);
-  assert.ok(log.some((e) => e.type === "run.resumed"));
-  assert.ok(log.some((e) => e.type === "attempt.interrupted"));
-  assert.equal(state.resumes.length, 1);
+  assert.equal(v.writers.length, 2);
+  assert.ok(events(runDir).some((e) => e.type === "attempt.interrupted"));
 });

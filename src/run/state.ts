@@ -21,6 +21,9 @@ export interface AttemptRecord {
   endedAt?: string;
   branch: string;
   evidenceDir: string;
+  /** The baseline (setup epoch and commit) this attempt repaired. */
+  baselineEpoch: string;
+  baselineSha: string;
   tirion?: {
     outcome: string;
     exitCode: number | null;
@@ -34,8 +37,9 @@ export interface AttemptRecord {
   evidence?: RepairEvidence;
   decision?: Decision;
   commit?: string;
-  branchAnalysisId?: string;
-  prAnalysisId?: string;
+  /** Analysis of the repaired code in the verification project, and the baseline analysis it was compared with. */
+  verifyAnalysisId?: string;
+  verifyBaselineAnalysisId?: string;
   pr?: { number: number; url: string; createdAt: string; finalState?: "ready" | "closed" | "draft" };
   /** Set when the attempt ended without a decision (crash, infrastructure error). */
   interrupted?: string;
@@ -58,6 +62,27 @@ export interface IssueRecord {
   attempts: AttemptRecord[];
   finalReasons: string[];
   issueUrl: string;
+  /** When SonarQube dates the issue (its introducing commit), if known. */
+  introducedAt?: string;
+  /** The baseline epoch whose analysis this record reflects (refreshed on re-sync while queued). */
+  seenAt: string;
+}
+
+export interface BaselineRecord {
+  epoch: string;
+  sha: string;
+  subject: string;
+  committedAt: string;
+  pinnedAt: string;
+  analysisId?: string;
+  ceTaskId?: string;
+  analysedAt?: string;
+  gate?: string;
+  openIssues: number;
+  verifyAnalysisId?: string;
+  verifyIssues?: number;
+  tests?: { configured: boolean; ran: boolean; runs: number; total: number; failing: number; flaky: number; error?: string };
+  newIssues: number;
 }
 
 export interface DeferredRecord {
@@ -82,17 +107,11 @@ export interface RunState {
   configFingerprint: string;
   environment: Record<string, string | undefined>;
   target: { repo: string; prRepo: string; baseBranch: string; projectKey: string; sonarMainBranch?: string };
-  baseline?: {
-    sha: string;
-    subject: string;
-    committedAt: string;
-    analysisId?: string;
-    ceTaskId?: string;
-    analysedAt?: string;
-    gate?: string;
-    openIssues: number;
-    tests?: { configured: boolean; ran: boolean; total: number; failing: number; error?: string };
-  };
+  /** The current baseline (the newest pinned commit). */
+  baseline?: BaselineRecord;
+  /** Every baseline the run pinned, oldest first (more than one when the base branch moved during the run). */
+  baselines: BaselineRecord[];
+  lastSyncAt?: string;
   queue: string[];
   issues: Record<string, IssueRecord>;
   deferred: DeferredRecord[];

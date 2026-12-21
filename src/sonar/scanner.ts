@@ -6,7 +6,7 @@
 
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { run } from "../util/proc.ts";
 import type { CeTask, GateStatus, SonarClient } from "./client.ts";
 
@@ -40,6 +40,8 @@ export interface ScanResult {
   submittedAt?: string;
   executedAt?: string;
   gate?: GateStatus;
+  /** Why the gate could not be read, when it could not (e.g. a plan without branch data). */
+  gateError?: string;
   dashboardUrl?: string;
   scannerExitCode: number | null;
   durationMs: number;
@@ -89,16 +91,18 @@ export function npmScannerPath(): string {
 
 export async function runScan(request: ScanRequest, client: SonarClient, sleep = (ms: number) => new Promise<void>((d) => setTimeout(d, ms))): Promise<ScanResult> {
   const started = Date.now();
-  mkdirSync(request.evidenceDir, { recursive: true });
-  const metadataFile = join(request.evidenceDir, "report-task.txt");
+  const evidenceDir = resolve(request.evidenceDir);
+  mkdirSync(evidenceDir, { recursive: true });
+  // The scanner insists on an absolute path for its metadata file.
+  const metadataFile = join(evidenceDir, "report-task.txt");
   rmSync(metadataFile, { force: true });
   const args = [npmScannerPath(), ...scannerArgs(request, metadataFile)];
   const scanner = await run(process.execPath, args, {
     cwd: request.baseDir,
     env: { ...process.env, SONAR_TOKEN: request.token },
     timeoutMs: request.timeoutSec * 1000,
-    stdoutFile: join(request.evidenceDir, "scanner.log"),
-    stderrFile: join(request.evidenceDir, "scanner.err.log")
+    stdoutFile: join(evidenceDir, "scanner.log"),
+    stderrFile: join(evidenceDir, "scanner.err.log")
   });
   const task = readReportTask(metadataFile);
   if (scanner.exitCode !== 0 || !task.ceTaskId) {
@@ -134,6 +138,14 @@ export async function runScan(request: ScanRequest, client: SonarClient, sleep =
   if (ce.status !== "SUCCESS" || !ce.analysisId) {
     return { ...base, error: ce.status === "SUCCESS" ? "the task has no analysisId" : `the server did not finish the analysis (${ce.status}${ce.errorMessage ? `: ${ce.errorMessage}` : ""})` };
   }
-  const gate = await client.gateForAnalysis(ce.analysisId);
-  return { ...base, ok: true, analysisId: ce.analysisId, gate, durationMs: Date.now() - started };
+  // The gate is informational (verification compares issues); a plan that refuses to show it must
+  // not turn a finished analysis into a crash.
+  let gate: GateStatus | undefined;
+  let gateError: string | undefined;
+  try {
+    gate = await client.gateForAnalysis(ce.analysisId);
+  } catch (error) {
+    gateError = (error as Error).message.slice(0, 300);
+  }
+  return { ...base, ok: true, analysisId: ce.analysisId, ...(gate ? { gate } : {}), ...(gateError ? { gateError } : {}), durationMs: Date.now() - started };
 }

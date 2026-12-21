@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ConfigError, resolveConfig } from "../src/config.ts";
-import { decideFinal, decideLocal, type RepairEvidence } from "../src/pipeline/decide.ts";
+import { blockedBefore, decide, type RepairEvidence } from "../src/pipeline/decide.ts";
 import { planRepair, renderRepairPrompt } from "../src/pipeline/plan.ts";
 import { effortMinutes, prioritise } from "../src/pipeline/prioritise.ts";
 import { config, issue, PROJECT } from "./helpers/issues.ts";
@@ -33,6 +33,20 @@ test("ranking favours high impact, well-tested, small repairs, and explains ever
   assert.equal(top.factors.impact, 5.2); // HIGH (4) × SECURITY (1.3)
   assert.equal(top.factors.verifiability, 1.32); // 0.6 + 0.8 × 0.9
   assert.ok(ranked[1]!.notes.includes("no tests cover the files in scope"));
+});
+
+test("new code is boosted, with the reason in the notes", () => {
+  const cfg = config();
+  const now = new Date("2026-12-21T06:00:00Z");
+  const { ranked } = prioritise(
+    [issue({ key: "old", impacts: [{ softwareQuality: "RELIABILITY", severity: "HIGH" }], creationDate: "2026-01-01T00:00:00+0000" }), issue({ key: "fresh", component: `${PROJECT}:app/new.py`, impacts: [{ softwareQuality: "MAINTAINABILITY", severity: "MEDIUM" }], creationDate: "2026-12-21T05:03:53+0000" })],
+    cfg,
+    undefined,
+    now
+  );
+  assert.deepEqual(ranked.map((r) => r.issue.key), ["fresh", "old"], "a MEDIUM regression from this morning outranks an old HIGH");
+  assert.equal(ranked[0]!.factors.impact, 6); // MEDIUM 3 × MAINTAINABILITY 1.0 × boost 2
+  assert.match(ranked[0]!.notes.join(" "), /new code: introduced 2026-12-21 05:03 UTC \(impact ×2\)/);
 });
 
 test("out-of-bounds issues are deferred with a reason, never silently dropped", () => {
@@ -80,11 +94,11 @@ test("the plan bounds the repair to the issue's data path, source first, with fi
   const task = planRepair(ranked!, { key: "pythonsecurity:S2083", name: "Path injection" }, cfg);
   assert.deepEqual(task.allowedFiles, ["app/files.py", "app/routes.py"]);
   assert.deepEqual(task.dataPath.map((s) => s.message), ["source", "sink"]);
-  assert.deepEqual(task.criteria.map((c) => c.id), ["target_fixed", "no_new_issues", "gate_ok", "no_new_test_failures", "diff_in_scope", "diff_in_budget", "tests_untouched"]);
+  assert.deepEqual(task.criteria.map((c) => c.id), ["target_fixed", "no_new_issues", "no_new_test_failures", "diff_in_scope", "diff_in_budget", "tests_untouched"]);
   const prompt = renderRepairPrompt(task, { code: [{ line: 10, text: "open(path)" }], testCommand: ["python", "-m", "pytest", "--junitxml={junit}"], previous: [{ attempt: 1, outcome: "retry", reasons: ["1 test(s) newly failing"] }] });
   assert.match(prompt, /Change only: `app\/files.py`, `app\/routes.py`/);
   assert.match(prompt, />    10 \| open\(path\)/);
-  assert.match(prompt, /`python -m pytest`/, "placeholders are not shown to the repairer");
+  assert.match(prompt, /`python -m pytest <path to that test file>`/, "placeholders are not shown to the repairer, and only a targeted run is suggested");
   assert.match(prompt, /Attempt 1 \(retry\): 1 test\(s\) newly failing/);
   assert.match(prompt, /```json/);
 });
@@ -95,68 +109,68 @@ const good: RepairEvidence = {
   tirion: { outcome: "success", claimFixed: true },
   diff: { files: ["app/service.py"], added: 1, removed: 1, violations: [] },
   tests: { configured: true, ran: true, total: 10, failing: ["t::old"], baselineFailing: ["t::old"], newlyFailing: [] },
-  branchScan: { ok: true, gate: "OK", newIssues: [] },
-  pr: { ok: true, gate: "OK", newIssues: [], targetFixed: true }
+  sonar: { ok: true, targetFixed: true, target: { rule: "python:S1", file: "app/service.py", before: 1, after: 0 }, newIssues: [] }
 };
 
-test("all checks passing: local pass, then accept after PR analysis", () => {
-  assert.equal(decideLocal(good, 1, 2).verdict, "pass_local");
-  const final = decideFinal(good, 1, 2);
-  assert.equal(final.verdict, "accept");
-  assert.deepEqual(final.failed, []);
+test("all checks passing: accept", () => {
+  const d = decide(good, 1, 2);
+  assert.equal(d.verdict, "accept");
+  assert.deepEqual(d.failed, []);
 });
 
 test("the repairer's claim never makes a failing repair pass", () => {
   const e = { ...good, tests: { ...good.tests!, failing: ["t::old", "t::new"], newlyFailing: ["t::new"] } };
-  const d = decideLocal(e, 1, 2);
+  const d = decide(e, 1, 2);
   assert.equal(d.verdict, "retry");
   assert.deepEqual(d.failed, ["no_new_test_failures"]);
-  assert.equal(decideLocal(e, 2, 2).verdict, "reject", "the last attempt rejects instead of retrying");
+  assert.equal(decide(e, 2, 2).verdict, "reject", "the last attempt rejects instead of retrying");
 });
 
-test("each failed criterion is named; several can fail together", () => {
-  const e: RepairEvidence = {
-    ...good,
-    diff: { files: ["x.py"], added: 200, removed: 0, violations: [{ criterion: "diff_in_scope", detail: "changes x.py" }, { criterion: "diff_in_budget", detail: "200 lines" }] },
-    branchScan: { ok: true, gate: "ERROR", newIssues: [{ key: "n1", rule: "python:S1", message: "m", file: "x.py", line: 1 }] }
-  };
-  const d = decideLocal(e, 1, 3);
-  assert.deepEqual(d.failed, ["diff_in_scope", "diff_in_budget", "no_new_issues", "gate_ok"]);
+test("SonarQube decides the target and new issues; several failures are named together", () => {
+  const notFixed = { ...good, sonar: { ...good.sonar!, targetFixed: false, target: { rule: "python:S1", file: "app/service.py", before: 1, after: 1 } } };
+  assert.deepEqual(decide(notFixed, 1, 2).failed, ["target_fixed"]);
+  assert.match(decide(notFixed, 1, 2).reasons[0]!, /still reports 1 × python:S1 in app\/service.py \(baseline 1\)/);
+  const smelly = { ...good, sonar: { ...good.sonar!, newIssues: [{ rule: "python:S9", file: "x.py", line: 3, message: "m" }] } };
+  assert.deepEqual(decide(smelly, 1, 2).failed, ["no_new_issues"]);
+  const outOfBounds: RepairEvidence = { ...good, diff: { files: ["x.py"], added: 200, removed: 0, violations: [{ criterion: "diff_in_scope", detail: "changes x.py" }, { criterion: "diff_in_budget", detail: "200 lines" }] } };
+  assert.deepEqual(decide(outOfBounds, 1, 3).failed, ["diff_in_scope", "diff_in_budget"]);
 });
 
-test("provider trouble does not count as an attempt; permission stops escalate", () => {
-  assert.equal(decideLocal({ tirion: { outcome: "quota" } }, 1, 2).verdict, "provider_retry");
-  assert.equal(decideLocal({ tirion: { outcome: "provider_unavailable" } }, 1, 2).verdict, "provider_retry");
-  assert.equal(decideLocal({ tirion: { outcome: "permission_denied" } }, 1, 2).verdict, "escalate");
-  assert.equal(decideLocal({ tirion: { outcome: "timeout" } }, 1, 2).verdict, "retry");
+test("provider trouble does not count; a stopped repairer's change is still judged on evidence", () => {
+  assert.equal(decide({ tirion: { outcome: "quota" } }, 1, 2).verdict, "provider_retry");
+  assert.equal(decide({ tirion: { outcome: "provider_unavailable" } }, 1, 2).verdict, "provider_retry");
+  for (const outcome of ["permission_denied", "incomplete", "step_limit", "timeout"] as const) {
+    const d = decide({ ...good, tirion: { outcome } }, 1, 2);
+    assert.equal(d.verdict, "accept", outcome);
+    assert.match(d.reasons.join(" "), new RegExp(`Tirion stopped early \\(${outcome}`));
+  }
+  assert.equal(decide({ tirion: { outcome: "permission_denied" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2).verdict, "escalate");
+  assert.equal(decide({ tirion: { outcome: "timeout" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2).verdict, "retry");
 });
 
 test("no change: retry, or escalate when the repairer says it cannot be done in bounds", () => {
-  assert.equal(decideLocal({ tirion: { outcome: "success" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2).verdict, "retry");
-  const d = decideLocal({ tirion: { outcome: "success", claimFixed: false, claimSummary: "needs an API change" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2);
+  assert.equal(decide({ tirion: { outcome: "success" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2).verdict, "retry");
+  const d = decide({ tirion: { outcome: "success", claimFixed: false, claimSummary: "needs an API change" }, diff: { files: [], added: 0, removed: 0, violations: [] } }, 1, 2);
   assert.equal(d.verdict, "escalate");
   assert.match(d.reasons[0]!, /needs an API change/);
 });
 
 test("anything that could not be checked keeps a repair out of 'verified'", () => {
   const noTests = { ...good, tests: { configured: false, ran: false, total: 0, failing: [], baselineFailing: [], newlyFailing: [] } };
-  const d = decideFinal(noTests, 1, 2);
-  assert.equal(d.verdict, "escalate");
-  assert.deepEqual(d.unchecked, ["no_new_test_failures"]);
-
-  const unknownTarget = { ...good, pr: { ...good.pr!, targetFixed: "unknown" as const } };
-  assert.equal(decideFinal(unknownTarget, 1, 2).verdict, "escalate");
-
-  const notFixed = { ...good, pr: { ...good.pr!, targetFixed: false } };
-  assert.deepEqual(decideFinal(notFixed, 1, 2).failed, ["target_fixed"]);
-
-  const scanBroke = { ...good, pr: { ok: false, error: "timeout", newIssues: [], targetFixed: "unknown" as const } };
-  assert.equal(decideFinal(scanBroke, 1, 2).verdict, "escalate");
+  assert.equal(decide(noTests, 1, 2).verdict, "escalate");
+  assert.deepEqual(decide(noTests, 1, 2).unchecked, ["no_new_test_failures"]);
+  assert.equal(decide({ ...good, sonar: { ...good.sonar!, targetFixed: "unknown" } }, 1, 2).verdict, "escalate");
+  assert.equal(decide({ ...good, sonar: { ok: false, error: "403", targetFixed: "unknown", newIssues: [] } }, 1, 2).verdict, "escalate");
+  assert.equal(decide({ ...good, tests: { ...good.tests!, ran: false, error: "timed out" } }, 1, 2).verdict, "escalate");
+  const { sonar: _sonar, ...withoutSonar } = good;
+  assert.equal(decide(withoutSonar, 1, 2).verdict, "escalate");
 });
 
-test("tests that cannot run escalate instead of passing", () => {
-  const e = { ...good, tests: { ...good.tests!, ran: false, error: "timed out" } };
-  assert.equal(decideLocal(e, 1, 2).verdict, "escalate");
+test("expensive checks are skipped once an attempt is already lost", () => {
+  assert.equal(blockedBefore(good, "sonar"), undefined);
+  assert.match(blockedBefore({ tirion: { outcome: "quota" } }, "tests")!, /provider/);
+  assert.match(blockedBefore({ ...good, tests: { ...good.tests!, newlyFailing: ["t::x"] } }, "sonar")!, /tests did not pass/);
+  assert.equal(blockedBefore({ ...good, tests: { ...good.tests!, newlyFailing: ["t::x"] } }, "tests"), undefined);
 });
 
 // ----------------------------------------------------------------------------------- Config
@@ -165,7 +179,10 @@ test("config defaults are safe and validation explains every problem", () => {
   const cfg = config();
   assert.equal(cfg.tirion.access, "workspace");
   assert.equal(cfg.tirion.shellSandbox, "required");
-  assert.equal(cfg.github.draftPrs, true);
+  assert.equal(cfg.github.draftPrs, false, "PRs open only after verification, so they are ready for review");
+  assert.equal(cfg.sonar.verifyProjectKey, `${PROJECT}_oracle_verify`);
+  assert.equal(cfg.tests.baselineRuns, 2);
+  assert.equal(cfg.run.resyncMinutes, 20);
   assert.ok(cfg.tirion.hiddenEnv.includes("SONAR_TOKEN"));
   assert.throws(
     () => resolveConfig({ target: { repo: "not a repo" }, sonar: { organization: "o", projectKey: "k" }, tirion: { access: "full" }, run: { maxRepairs: 0 } }, ".", {}),

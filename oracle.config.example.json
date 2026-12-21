@@ -13,41 +13,91 @@
       "sonar.tests": "tests",
       "sonar.python.version": "3.12"
     },
-    "preScanBranch": true
+    "verifyProjectKey": "your-sonarcloud-org_your-public-repo_oracle_verify"
   },
   "tests": {
-    "command": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml={junit}", "--cov=.", "--cov-report=xml:{coverage}"],
+    "command": [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--junitxml={junit}",
+      "--cov=.",
+      "--cov-report=xml:{coverage}"
+    ],
     "coverageProperty": "sonar.python.coverage.reportPaths",
-    "timeoutSec": 900
+    "timeoutSec": 900,
+    "baselineRuns": 2
   },
   "run": {
     "durationHours": 6,
-    "maxRepairs": 12,
+    "maxRepairs": 30,
     "maxAttemptsPerIssue": 2,
     "heartbeatSeconds": 300,
+    "resyncMinutes": 20,
     "workDir": "runs"
   },
   "selection": {
-    "qualities": ["SECURITY", "RELIABILITY", "MAINTAINABILITY"],
+    "qualities": [
+      "SECURITY",
+      "RELIABILITY",
+      "MAINTAINABILITY"
+    ],
     "minSeverity": "LOW",
     "maxEffortMinutes": 60,
     "maxFilesPerRepair": 3,
-    "maxChangedLines": 80
+    "maxChangedLines": 80,
+    "newCodeDays": 3,
+    "newCodeBoost": 2
   },
   "tirion": {
     "binary": "tirion",
     "maxModelRequests": 40,
     "timeoutSec": 1800,
     "providers": [
-      { "name": "claude-pro-sonnet", "providerProfile": "claude-plan", "model": "claude-sonnet-5-5", "reasoningEffort": "medium", "cooldownMinutes": 30 },
-      { "name": "claude-pro-haiku", "providerProfile": "claude-plan", "model": "claude-haiku-5-5", "reasoningEffort": "medium", "cooldownMinutes": 30 },
-      { "name": "cerebras-free", "providerProfile": "cerebras", "model": "gpt-oss-120b", "cooldownMinutes": 60, "runRequestBudget": 50 },
-      { "name": "gemini-free", "providerProfile": "google", "model": "gemini-3.5-flash-lite", "cooldownMinutes": 60, "runRequestBudget": 400 },
-      { "name": "openrouter-free", "providerProfile": "openrouter", "model": "z-ai/glm-5.3:free", "cooldownMinutes": 60, "runRequestBudget": 45 }
+      {
+        "name": "claude-pro-sonnet",
+        "providerProfile": "claude-plan",
+        "model": "claude-sonnet-5-5",
+        "reasoningEffort": "medium",
+        "cooldownMinutes": 30
+      },
+      {
+        "name": "claude-pro-haiku",
+        "providerProfile": "claude-plan",
+        "model": "claude-haiku-5-5",
+        "reasoningEffort": "medium",
+        "cooldownMinutes": 30
+      },
+      {
+        "name": "cerebras-free",
+        "providerProfile": "cerebras",
+        "model": "gpt-oss-120b",
+        "cooldownMinutes": 60,
+        "runRequestBudget": 50
+      },
+      {
+        "name": "gemini-free",
+        "providerProfile": "google",
+        "model": "gemini-3.5-flash-lite",
+        "cooldownMinutes": 60,
+        "runRequestBudget": 400
+      },
+      {
+        "name": "openrouter-free",
+        "providerProfile": "openrouter",
+        "model": "z-ai/glm-5.3:free",
+        "cooldownMinutes": 60,
+        "runRequestBudget": 45
+      }
     ]
   },
   "github": {
-    "draftPrs": true,
-    "labels": ["oracle"]
+    "draftPrs": false,
+    "labels": [
+      "oracle"
+    ]
   }
 }

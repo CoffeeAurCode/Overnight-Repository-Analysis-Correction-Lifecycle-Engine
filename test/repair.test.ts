@@ -42,6 +42,10 @@ test("exit codes and classifications map to outcomes", () => {
   assert.equal(classifyTirion(1, { exit_classification: "structured_output_invalid" }, "", false).outcome, "invalid_output");
   assert.equal(classifyTirion(1, { exit_classification: "failure" }, "something broke", false).outcome, "failed");
   assert.equal(classifyTirion(0, { exit_classification: "success" }, "we discussed credit card validation", false).outcome, "success");
+  // Seen on the first real run (2026-12-20): the claude_code stream died while a tool ran for minutes.
+  assert.equal(classifyTirion(1, { exit_classification: "failure", outcome: { status: "failed" }, error: "provider stream failed: Claude Code stopped before it answered · try again; gave up after 5 reconnect attempts over 24s; try again" }, "", false).outcome, "provider_unavailable");
+  // And Tirion's completion check giving up on a suite with pre-existing failures.
+  assert.equal(classifyTirion(1, { exit_classification: "incomplete", outcome: { status: "incomplete", reason: "recovery_exhausted" } }, "", false).outcome, "incomplete");
 });
 
 test("the repairer's account is read from the answer's trailing JSON block", () => {

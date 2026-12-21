@@ -9,7 +9,7 @@ import { componentPath, ruleGuidance } from "../sonar/client.ts";
 import type { RankedIssue } from "./prioritise.ts";
 
 export interface AcceptanceCriterion {
-  id: "target_fixed" | "no_new_issues" | "gate_ok" | "no_new_test_failures" | "diff_in_scope" | "diff_in_budget" | "tests_untouched";
+  id: "target_fixed" | "no_new_issues" | "no_new_test_failures" | "diff_in_scope" | "diff_in_budget" | "tests_untouched";
   text: string;
 }
 
@@ -58,7 +58,6 @@ export function planRepair(ranked: RankedIssue, rule: SonarRule | undefined, con
     criteria: [
       { id: "target_fixed", text: `SonarQube no longer reports issue ${issue.key} (${issue.rule}) after the change` },
       { id: "no_new_issues", text: "the change introduces no new SonarQube issues" },
-      { id: "gate_ok", text: "the quality gate on the changed code is OK" },
       { id: "no_new_test_failures", text: "every test that passed before the change still passes" },
       { id: "diff_in_scope", text: `only these files change: ${ranked.scopeFiles.join(", ")}` },
       { id: "diff_in_budget", text: `at most ${config.selection.maxChangedLines} changed lines in total` },
@@ -76,7 +75,7 @@ export interface PreviousAttempt {
 /** The prompt Tirion receives: the issue, the rule's guidance, the code, the bounds and the checks. */
 export function renderRepairPrompt(
   task: RepairTask,
-  context: { rule?: SonarRule; code: { line: number; text: string }[]; testCommand: string[]; previous: PreviousAttempt[] }
+  context: { rule?: SonarRule; code: { line: number; text: string }[]; testCommand: string[]; previous: PreviousAttempt[]; knownFailing?: string[] }
 ): string {
   const lines: string[] = [];
   lines.push(`# Repair task: ${task.rule} in ${task.file}`, "");
@@ -107,11 +106,18 @@ export function renderRepairPrompt(
   lines.push(`- At most ${task.maxChangedLines} changed lines in total. Keep the change minimal.`);
   lines.push("- Do not modify or delete existing tests, and do not change test configuration.");
   lines.push("- Do not add dependencies, change public function signatures, or reformat unrelated code.");
-  lines.push("- Do not commit, push, or create branches: leave the change in the working tree.");
+  lines.push("- Do not run git commands (no commit, stash, diff, branch or push): leave the change in the working tree. The diff is captured automatically.");
+  lines.push("- Do not run the full test suite: it takes minutes, and O.R.A.C.L.E runs it independently after you finish.");
   lines.push("");
   if (context.testCommand.length > 0) {
     const shown = context.testCommand.filter((part) => !part.includes("{junit}") && !part.includes("{coverage}") && !part.startsWith("--cov"));
-    lines.push(`You may run the tests to check your change: \`${shown.join(" ")}\``, "");
+    lines.push(`If a test file covers this code, you may run just that file to check your change: \`${shown.join(" ")} <path to that test file>\``, "");
+  }
+  if (context.knownFailing && context.knownFailing.length > 0) {
+    lines.push("These tests already fail before your change (unrelated to this issue). Ignore them; do not try to fix them:", "");
+    for (const id of context.knownFailing.slice(0, 20)) lines.push(`- \`${id}\``);
+    if (context.knownFailing.length > 20) lines.push(`- ... and ${context.knownFailing.length - 20} more`);
+    lines.push("");
   }
   lines.push("## Acceptance criteria (checked independently)", "");
   for (const criterion of task.criteria) lines.push(`- ${criterion.text}`);

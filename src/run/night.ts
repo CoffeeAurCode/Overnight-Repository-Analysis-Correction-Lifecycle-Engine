@@ -4,11 +4,18 @@
 // Every step is an Omega durable-task "activity" under an idempotency key: once it has succeeded,
 // a crash and resume replays its journaled result instead of running it again. That holds for side
 // effects (a scan, a Tirion repair, a push) and for decisions alike, so a resumed run can never
-// reach a different verdict from the same evidence. Each repair attempt is
-// its own epoch (attempt-1, attempt-2, ...): Omega makes a failed step terminal for its epoch, so a
-// retry is always a fresh, fully recorded attempt. A Tirion step that was interrupted mid-run is
-// never re-driven blindly (it may already have spent model quota); the attempt is marked
-// interrupted and a new one starts.
+// reach a different verdict from the same evidence.
+//
+// - Each baseline is its own "setup" epoch (baseline-1, baseline-2, ...). The run re-fetches the
+//   base branch every run.resyncMinutes; when it has moved, the new commit is pinned, tested and
+//   analysed, and its issues are merged into the queue (new code first).
+// - Each repair attempt is its own epoch (attempt-1, attempt-2, ...): Omega makes a failed step
+//   terminal for its epoch, so a retry is always a fresh, fully recorded attempt.
+// - A Tirion step that was interrupted mid-run is never re-driven blindly (it may already have
+//   spent model quota); the attempt is marked interrupted and a new one starts.
+// - Verification never needs branch data: the repaired code and the baseline are analysed as the
+//   main branch of the same public verification project and compared (see verify/sonar-diff.ts).
+//   Only a repair that passes everything is committed, pushed and opened as a pull request.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +30,7 @@ import {
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import { prRepoOf } from "../config.ts";
 import type { Ledger } from "../evidence/ledger.ts";
-import { decideFinal, decideLocal, type Decision, type RepairEvidence, type ScanEvidence, type TestEvidence } from "../pipeline/decide.ts";
+import { blockedBefore, decide, type Decision, type RepairEvidence, type SonarEvidence, type TestEvidence } from "../pipeline/decide.ts";
 import { planRepair, renderRepairPrompt, REPAIR_OUTPUT_SCHEMA, type PreviousAttempt, type RepairTask } from "../pipeline/plan.ts";
 import { prioritise, type FileCoverage } from "../pipeline/prioritise.ts";
 import { chooseTier, nextRepairNotBefore, pacingSeconds, recordTierOutcome } from "../repair/providers.ts";
@@ -32,10 +39,11 @@ import { componentPath, type SonarIssue, type SonarRule } from "../sonar/client.
 import type { ScanResult } from "../sonar/scanner.ts";
 import { isObject, toJson, type JsonValue } from "../util/json.ts";
 import { checkDiff } from "../verify/scope.ts";
+import { compareIssueSets } from "../verify/sonar-diff.ts";
 import { newlyFailing, type TestRun } from "../verify/tests.ts";
-import { renderPrBody, renderPrVerdictComment } from "../report/pr.ts";
+import { renderPrBody } from "../report/pr.ts";
 import type { Ports } from "./ports.ts";
-import { saveState, type AttemptRecord, type IssueRecord, type RunState } from "./state.ts";
+import { saveState, type AttemptRecord, type BaselineRecord, type IssueRecord, type RunState } from "./state.ts";
 
 const CLAIM_LEASE_MS = 4 * 60 * 60 * 1000;
 const MAX_UNCOUNTED_ATTEMPTS = 8;
@@ -118,29 +126,58 @@ async function waitUntil(run: RunContext, until: Date, reason: string): Promise<
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stage 01 · Discover (and 02 · Prioritise): pin the baseline, test it, scan it, read the issues.
+// Stage 01 · Discover (and 02 · Prioritise): pin a baseline, test it, analyse it, read the issues.
 // ---------------------------------------------------------------------------------------------
 
-interface SetupResult {
+export interface BaselineTests {
+  configured: boolean;
+  ran: boolean;
+  runs: number;
+  total: number;
+  /** Failing in ANY baseline run: never blamed on a repair. */
+  failing: string[];
+  /** Failing in some baseline runs but not all. */
+  flaky: string[];
+  ids: string[];
+  error?: string;
+  coverage?: [string, number][];
+}
+
+export interface Baseline {
+  epoch: string;
   cloneDir: string;
   baselineDir: string;
-  baseline: { sha: string; subject: string; committedAt: string };
+  commit: { sha: string; subject: string; committedAt: string };
   sonarMainBranch: string;
-  baselineTests: Pick<TestRun, "configured" | "ran" | "total" | "failing" | "ids" | "error"> & { coverage?: [string, number][] };
+  tests: BaselineTests;
   scan: ScanResult;
+  verify: { analysisId?: string; issues: SonarIssue[] };
   issues: SonarIssue[];
   rules: { key: string; name: string }[];
   prioritised: { ranked: RankedSummary[]; deferred: { key: string; reason: string }[] };
 }
 
-export async function discover(run: RunContext, journal: FileOmegaDurableTaskJournalStore): Promise<SetupResult> {
+interface RankedSummary {
+  key: string;
+  score: number;
+  factors: IssueRecord["factors"];
+  notes: string[];
+  scopeFiles: string[];
+  severity: string;
+  qualities: string[];
+}
+
+/** The id for the next setup epoch: one more than the epochs the journal already has. */
+export async function nextBaselineEpoch(journal: FileOmegaDurableTaskJournalStore): Promise<string> {
+  const epochs = new Set((await journal.list({ taskId: "setup" })).map((r) => r.epochId));
+  return `baseline-${epochs.size + 1}`;
+}
+
+export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTaskJournalStore, epoch: string): Promise<Baseline> {
   const { config, ports } = run;
-  const epochId = `baseline-${run.state.resumes.length + 1}`;
-  const existing = await journal.list({ taskId: "setup" });
-  // Reuse the last setup epoch that succeeded (a resumed run keeps its baseline).
-  const succeededEpoch = [...new Set(existing.map((r) => r.epochId))].find((id) => existing.filter((r) => r.epochId === id).some((r) => r.stepId === "issues" && r.status === "succeeded"));
-  const useEpoch = succeededEpoch ?? epochId;
   const workDir = config.run.workDir;
+  const evidenceDir = join(run.runDir, "baselines", epoch);
+  const verifyKey = config.sonar.verifyProjectKey;
   const steps: OmegaDurableTaskStepDefinition[] = [
     {
       stepId: "clone",
@@ -160,8 +197,8 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       handler: async (ctx) => {
         const cloneDir = prior<{ cloneDir: string }>(ctx, "clone")!.cloneDir;
         const sha = prior<{ sha: string }>(ctx, "baseline")!.sha;
-        const dir = join(run.runDir, "worktrees", "baseline");
-        await ports.git.addWorktree(cloneDir, dir, `oracle/${run.state.runId}/baseline`, sha);
+        const dir = join(run.runDir, "worktrees", epoch);
+        await ports.git.addWorktree(cloneDir, dir, `oracle/${run.state.runId}/${epoch}`, sha);
         return ok({ baselineDir: dir });
       }
     },
@@ -170,20 +207,31 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       stepKind: "activity",
       handler: async (ctx) => {
         const dir = prior<{ baselineDir: string }>(ctx, "baseline-worktree")!.baselineDir;
-        const evidenceDir = join(run.runDir, "baseline");
         mkdirSync(evidenceDir, { recursive: true });
-        const result = await withHeartbeat(run, "baseline tests", () =>
-          ports.tests({ command: config.tests.command, cwd: dir, evidenceDir, label: "baseline", timeoutSec: config.tests.timeoutSec })
-        );
-        return ok({
-          configured: result.configured,
-          ran: result.ran,
-          total: result.total,
-          failing: result.failing,
-          ids: result.ids,
-          ...(result.error ? { error: result.error } : {}),
-          ...(result.coverage ? { coverage: [...result.coverage.entries()].map(([file, c]) => [file, c.lineRate]) } : {})
-        });
+        const runs: TestRun[] = [];
+        for (let n = 1; n <= Math.max(1, config.tests.baselineRuns); n++) {
+          const result = await withHeartbeat(run, `baseline tests (run ${n} of ${config.tests.baselineRuns})`, () =>
+            ports.tests({ command: config.tests.command, cwd: dir, evidenceDir, label: n === 1 ? "baseline" : `baseline-${n}`, timeoutSec: config.tests.timeoutSec })
+          );
+          runs.push(result);
+          if (!result.configured || !result.ran) break;
+        }
+        const first = runs[0]!;
+        const ran = runs.filter((r) => r.ran);
+        const union = [...new Set(ran.flatMap((r) => r.failing))].sort();
+        const flaky = union.filter((id) => !ran.every((r) => r.failing.includes(id)));
+        const tests: BaselineTests = {
+          configured: first.configured,
+          ran: ran.length > 0,
+          runs: ran.length,
+          total: first.total,
+          failing: union,
+          flaky,
+          ids: [...new Set(ran.flatMap((r) => r.ids))].sort(),
+          ...(first.error ? { error: first.error } : {}),
+          ...(first.coverage ? { coverage: [...first.coverage.entries()].map(([file, c]) => [file, c.lineRate] as [string, number]) } : {})
+        };
+        return ok(tests);
       }
     },
     {
@@ -197,14 +245,35 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       handler: async (ctx) => {
         const dir = prior<{ baselineDir: string }>(ctx, "baseline-worktree")!.baselineDir;
         const sha = prior<{ sha: string }>(ctx, "baseline")!.sha;
-        const tests = prior<{ coverage?: unknown }>(ctx, "baseline-tests");
+        const tests = prior<BaselineTests>(ctx, "baseline-tests");
         const properties = { ...config.sonar.properties };
-        if (tests?.coverage && config.tests.coverageProperty) properties[config.tests.coverageProperty] = join(run.runDir, "baseline", "baseline-coverage.xml");
+        if (tests?.coverage && config.tests.coverageProperty) properties[config.tests.coverageProperty] = join(evidenceDir, "baseline-coverage.xml");
         const result = await withHeartbeat(run, "baseline SonarQube analysis", () =>
-          ports.scan({ baseDir: dir, revision: sha, scope: { kind: "main" }, properties, evidenceDir: join(run.runDir, "baseline", "scan") })
+          ports.scan({ baseDir: dir, revision: sha, scope: { kind: "main" }, properties, evidenceDir: join(evidenceDir, "scan") })
         );
         if (!result.ok) throw new Error(`baseline analysis failed: ${result.error}`);
         return ok(result);
+      }
+    },
+    {
+      stepId: "verify-project",
+      stepKind: "activity",
+      input: { key: verifyKey },
+      handler: async () => ok(await ports.sonar.ensureProject(verifyKey, `${config.sonar.projectKey} (O.R.A.C.L.E verification)`))
+    },
+    {
+      stepId: "verify-baseline",
+      stepKind: "activity",
+      handler: async (ctx) => {
+        const dir = prior<{ baselineDir: string }>(ctx, "baseline-worktree")!.baselineDir;
+        const sha = prior<{ sha: string }>(ctx, "baseline")!.sha;
+        const result = await withHeartbeat(run, "baseline analysis in the verification project", () =>
+          ports.scan({ projectKey: verifyKey, baseDir: dir, revision: sha, scope: { kind: "main" }, properties: config.sonar.properties, evidenceDir: join(evidenceDir, "verify-scan") })
+        );
+        if (!result.ok) throw new Error(`baseline analysis in the verification project failed: ${result.error}`);
+        const found = await ports.sonar.searchIssues({ projectKey: verifyKey, issueStatuses: ["OPEN", "CONFIRMED"] });
+        writeFileSync(join(evidenceDir, "verify-issues.json"), JSON.stringify(found.issues, null, 2), "utf8");
+        return ok({ analysisId: result.analysisId, issues: found.issues });
       }
     },
     {
@@ -212,7 +281,7 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       stepKind: "activity",
       handler: async () => {
         const found = await ports.sonar.searchIssues({ projectKey: config.sonar.projectKey, issueStatuses: ["OPEN", "CONFIRMED"] });
-        writeFileSync(join(run.runDir, "baseline", "issues.json"), JSON.stringify(found, null, 2), "utf8");
+        writeFileSync(join(evidenceDir, "issues.json"), JSON.stringify(found, null, 2), "utf8");
         return ok({ issues: found.issues, rules: found.rules.map((r) => ({ key: r.key, name: r.name })) });
       }
     },
@@ -221,111 +290,166 @@ export async function discover(run: RunContext, journal: FileOmegaDurableTaskJou
       stepKind: "activity",
       handler: (ctx) => {
         const issues = prior<{ issues: SonarIssue[] }>(ctx, "issues")!.issues;
-        const tests = prior<SetupResult["baselineTests"]>(ctx, "baseline-tests")!;
+        const tests = prior<BaselineTests>(ctx, "baseline-tests")!;
         const coverage = tests.coverage ? new Map<string, FileCoverage>(tests.coverage.map(([f, r]) => [f, { lineRate: r }])) : undefined;
-        const { ranked, deferred } = prioritise(issues, config, coverage);
-        return ok({ ranked: ranked.map((r) => ({ key: r.issue.key, score: r.score, factors: r.factors, notes: r.notes, scopeFiles: r.scopeFiles, severity: r.worstSeverity, qualities: r.qualities })), deferred: deferred.map((d) => ({ key: d.issue.key, reason: d.reason })) });
+        const { ranked, deferred } = prioritise(issues, config, coverage, ports.now());
+        return ok({
+          ranked: ranked.map((r) => ({ key: r.issue.key, score: r.score, factors: r.factors, notes: r.notes, scopeFiles: r.scopeFiles, severity: r.worstSeverity, qualities: r.qualities })),
+          deferred: deferred.map((d) => ({ key: d.issue.key, reason: d.reason }))
+        });
       }
     }
   ];
-  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: useEpoch, steps: instrument(run, "setup", { epoch: useEpoch }, steps), journal, claimLeaseMs: CLAIM_LEASE_MS });
+  mkdirSync(evidenceDir, { recursive: true });
+  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: epoch, steps: instrument(run, "setup", { epoch }, steps), journal, claimLeaseMs: CLAIM_LEASE_MS });
   for (const step of receipt.steps) {
-    run.ledger.append("setup.step", { epoch: useEpoch, step: step.stepId, status: step.status, replayed: step.replayed, ...(step.error ? { error: step.error } : {}) });
+    run.ledger.append("setup.step", { epoch, step: step.stepId, status: step.status, replayed: step.replayed, ...(step.error ? { error: step.error } : {}) });
   }
   if (receipt.status !== "succeeded") {
     const failed = receipt.steps.find((s) => s.status === "failed");
-    throw new Error(`Discovery failed at step "${failed?.stepId}": ${failed?.error ?? "unknown error"}`);
+    throw new Error(`Discovery (${epoch}) failed at step "${failed?.stepId}": ${failed?.error ?? "unknown error"}`);
   }
   const r = <T>(id: string) => receipt.steps.find((step) => step.stepId === id)!.result as unknown as T;
   const issuesResult = r<{ issues: SonarIssue[]; rules: { key: string; name: string }[] }>("issues");
   return {
+    epoch,
     cloneDir: r<{ cloneDir: string }>("clone").cloneDir,
     baselineDir: r<{ baselineDir: string }>("baseline-worktree").baselineDir,
-    baseline: r<SetupResult["baseline"]>("baseline"),
+    commit: r<Baseline["commit"]>("baseline"),
     sonarMainBranch: r<{ name: string }>("sonar-main-branch").name,
-    baselineTests: r<SetupResult["baselineTests"]>("baseline-tests"),
+    tests: r<BaselineTests>("baseline-tests"),
     scan: r<ScanResult>("baseline-scan"),
+    verify: r<Baseline["verify"]>("verify-baseline"),
     issues: issuesResult.issues,
     rules: issuesResult.rules,
-    prioritised: r<SetupResult["prioritised"]>("prioritise")
+    prioritised: r<Baseline["prioritised"]>("prioritise")
   };
 }
 
-interface RankedSummary {
-  key: string;
-  score: number;
-  factors: IssueRecord["factors"];
-  notes: string[];
-  scopeFiles: string[];
-  severity: string;
-  qualities: string[];
+/** Records a newly pinned baseline in the state and the evidence log (idempotent per epoch). */
+export function recordBaseline(run: RunContext, b: Baseline): void {
+  const { state } = run;
+  state.target.sonarMainBranch = b.sonarMainBranch;
+  if (state.baselines.some((x) => x.epoch === b.epoch)) {
+    state.baseline = state.baselines.find((x) => x.epoch === b.epoch)!;
+    return;
+  }
+  const previous = state.baseline;
+  const previousKeys = new Set(previous ? Object.keys(state.issues) : []);
+  const record: BaselineRecord = {
+    epoch: b.epoch,
+    sha: b.commit.sha,
+    subject: b.commit.subject,
+    committedAt: b.commit.committedAt,
+    pinnedAt: run.ports.now().toISOString(),
+    ...(b.scan.analysisId ? { analysisId: b.scan.analysisId } : {}),
+    ...(b.scan.ceTaskId ? { ceTaskId: b.scan.ceTaskId } : {}),
+    ...(b.scan.executedAt ? { analysedAt: b.scan.executedAt } : {}),
+    ...(b.scan.gate ? { gate: b.scan.gate.status } : {}),
+    openIssues: b.issues.length,
+    ...(b.verify.analysisId ? { verifyAnalysisId: b.verify.analysisId } : {}),
+    verifyIssues: b.verify.issues.length,
+    tests: { configured: b.tests.configured, ran: b.tests.ran, runs: b.tests.runs, total: b.tests.total, failing: b.tests.failing.length, flaky: b.tests.flaky.length, ...(b.tests.error ? { error: b.tests.error } : {}) },
+    newIssues: previous ? b.issues.filter((i) => !previousKeys.has(i.key) && !state.deferred.some((d) => d.issueKey === i.key)).length : b.issues.length
+  };
+  state.baselines.push(record);
+  state.baseline = record;
+  run.ledger.append("baseline.pinned", {
+    epoch: b.epoch,
+    sha: b.commit.sha,
+    subject: b.commit.subject,
+    committedAt: b.commit.committedAt,
+    previousSha: previous?.sha ?? null,
+    sonarAnalysisId: b.scan.analysisId ?? null,
+    sonarCeTaskId: b.scan.ceTaskId ?? null,
+    sonarSubmittedAt: b.scan.submittedAt ?? null,
+    sonarExecutedAt: b.scan.executedAt ?? null,
+    gate: b.scan.gate?.status ?? null,
+    openIssues: b.issues.length,
+    verifyProject: run.config.sonar.verifyProjectKey,
+    verifyAnalysisId: b.verify.analysisId ?? null,
+    verifyIssues: b.verify.issues.length,
+    tests: toJson(record.tests),
+    flakyTests: b.tests.flaky
+  });
+  persist(run);
 }
 
-/** Records the baseline and builds the repair queue in the run state (first time only). */
-export function recordDiscovery(run: RunContext, setup: SetupResult): void {
+/**
+ * Builds or refreshes the repair queue from a baseline. Issues already attempted keep their place
+ * (their location is refreshed); issues not yet started are re-ranked together with any new ones,
+ * and the best fill the remaining repair budget. Issues that disappeared upstream are closed out.
+ */
+export function mergeQueue(run: RunContext, b: Baseline): void {
   const { config, state, ports } = run;
   const project = config.sonar.projectKey;
-  state.target.sonarMainBranch = setup.sonarMainBranch;
-  if (!state.baseline) {
-    state.baseline = {
-      sha: setup.baseline.sha,
-      subject: setup.baseline.subject,
-      committedAt: setup.baseline.committedAt,
-      ...(setup.scan.analysisId ? { analysisId: setup.scan.analysisId } : {}),
-      ...(setup.scan.ceTaskId ? { ceTaskId: setup.scan.ceTaskId } : {}),
-      ...(setup.scan.executedAt ? { analysedAt: setup.scan.executedAt } : {}),
-      ...(setup.scan.gate ? { gate: setup.scan.gate.status } : {}),
-      openIssues: setup.issues.length,
-      tests: {
-        configured: setup.baselineTests.configured,
-        ran: setup.baselineTests.ran,
-        total: setup.baselineTests.total,
-        failing: setup.baselineTests.failing.length,
-        ...(setup.baselineTests.error ? { error: setup.baselineTests.error } : {})
+  const byKey = new Map(b.issues.map((i) => [i.key, i]));
+  const ruleNames = new Map(b.rules.map((r) => [r.key, r.name]));
+  const rankedByKey = new Map(b.prioritised.ranked.map((r) => [r.key, r]));
+  const previousQueue = new Set(state.queue);
+  const dropped: { key: string; reason: string }[] = [];
+
+  // 1. Issues already worked on: refresh their location, or close them if the code moved on.
+  const started = Object.values(state.issues).filter((item) => item.attempts.length > 0 || !["queued"].includes(item.status));
+  for (const item of started) {
+    if (item.status !== "queued" && item.status !== "in_progress") continue;
+    const issue = byKey.get(item.issueKey);
+    if (!issue) {
+      if (!item.attempts.some((a) => !a.endedAt)) {
+        item.status = "not_reached";
+        item.finalReasons = [`no longer reported at ${b.commit.sha.slice(0, 12)} (fixed or changed upstream)`];
+        dropped.push({ key: item.issueKey, reason: item.finalReasons[0]! });
       }
-    };
-    run.ledger.append("baseline.pinned", {
-      sha: setup.baseline.sha,
-      subject: setup.baseline.subject,
-      committedAt: setup.baseline.committedAt,
-      sonarAnalysisId: setup.scan.analysisId ?? null,
-      sonarCeTaskId: setup.scan.ceTaskId ?? null,
-      sonarSubmittedAt: setup.scan.submittedAt ?? null,
-      sonarExecutedAt: setup.scan.executedAt ?? null,
-      gate: setup.scan.gate?.status ?? null,
-      openIssues: setup.issues.length,
-      tests: state.baseline.tests ?? null
-    });
-  }
-  if (state.queue.length === 0 && Object.keys(state.issues).length === 0) {
-    const byKey = new Map(setup.issues.map((i) => [i.key, i]));
-    const ruleNames = new Map(setup.rules.map((r) => [r.key, r.name]));
-    for (const ranked of setup.prioritised.ranked.slice(0, config.run.maxRepairs)) {
-      const issue = byKey.get(ranked.key)!;
-      state.issues[issue.key] = {
-        issueKey: issue.key,
-        rule: issue.rule,
-        ruleName: ruleNames.get(issue.rule) ?? issue.rule,
-        message: issue.message,
-        file: componentPath(issue.component, project),
-        ...(issue.line !== undefined ? { line: issue.line } : {}),
-        severity: ranked.severity,
-        qualities: ranked.qualities,
-        score: ranked.score,
-        factors: ranked.factors,
-        notes: ranked.notes,
-        scopeFiles: ranked.scopeFiles,
-        status: "queued",
-        attempts: [],
-        finalReasons: [],
-        issueUrl: ports.sonar.issueUrl(project, issue.key)
-      };
-      state.queue.push(issue.key);
+      continue;
     }
-    const beyondBudget = setup.prioritised.ranked.slice(config.run.maxRepairs).map((r) => ({ key: r.key, reason: `ranked below the run's repair budget of ${config.run.maxRepairs}` }));
-    for (const d of [...setup.prioritised.deferred, ...beyondBudget]) {
+    item.message = issue.message;
+    if (issue.line !== undefined) item.line = issue.line;
+    const ranked = rankedByKey.get(item.issueKey);
+    if (ranked) item.scopeFiles = ranked.scopeFiles;
+    item.seenAt = b.epoch;
+  }
+
+  // 2. Not yet started: drop them and re-rank with everything else that is new.
+  for (const key of [...state.queue]) {
+    const item = state.issues[key]!;
+    if (item.status === "queued" && item.attempts.length === 0) delete state.issues[key];
+  }
+  const startedCount = Object.keys(state.issues).length;
+  const slots = Math.max(0, config.run.maxRepairs - startedCount);
+  const candidates = b.prioritised.ranked.filter((r) => !state.issues[r.key]);
+  const take = candidates.slice(0, slots);
+  for (const ranked of take) {
+    const issue = byKey.get(ranked.key)!;
+    state.issues[issue.key] = {
+      issueKey: issue.key,
+      rule: issue.rule,
+      ruleName: ruleNames.get(issue.rule) ?? issue.rule,
+      message: issue.message,
+      file: componentPath(issue.component, project),
+      ...(issue.line !== undefined ? { line: issue.line } : {}),
+      severity: ranked.severity,
+      qualities: ranked.qualities,
+      score: ranked.score,
+      factors: ranked.factors,
+      notes: ranked.notes,
+      scopeFiles: ranked.scopeFiles,
+      status: "queued",
+      attempts: [],
+      finalReasons: [],
+      issueUrl: ports.sonar.issueUrl(project, issue.key),
+      ...(issue.creationDate ? { introducedAt: issue.creationDate } : {}),
+      seenAt: b.epoch
+    };
+  }
+  state.queue = [...state.queue.filter((key) => state.issues[key]), ...take.map((r) => r.key).filter((key) => !state.queue.includes(key))];
+
+  // 3. Everything else is deferred, with its reason.
+  const beyond = candidates.slice(slots).map((r) => ({ key: r.key, reason: `ranked below the run's repair budget of ${config.run.maxRepairs}` }));
+  state.deferred = [...b.prioritised.deferred, ...beyond]
+    .filter((d) => !state.issues[d.key])
+    .map((d) => {
       const issue = byKey.get(d.key)!;
-      state.deferred.push({
+      return {
         issueKey: issue.key,
         rule: issue.rule,
         file: componentPath(issue.component, project),
@@ -333,24 +457,31 @@ export function recordDiscovery(run: RunContext, setup: SetupResult): void {
         message: issue.message,
         reason: d.reason,
         issueUrl: ports.sonar.issueUrl(project, issue.key)
-      });
-    }
-    run.ledger.append("queue.ranked", {
-      candidates: setup.issues.length,
-      queued: state.queue.map((key) => ({ key, rule: state.issues[key]!.rule, file: state.issues[key]!.file, score: state.issues[key]!.score, factors: toJson(state.issues[key]!.factors) })),
-      deferred: state.deferred.length,
-      formula: "score = impact × verifiability ÷ risk"
+      };
     });
-  }
+
+  const added = take.map((r) => r.key).filter((key) => !previousQueue.has(key));
+  run.ledger.append("queue.ranked", {
+    epoch: b.epoch,
+    candidates: b.issues.length,
+    queued: state.queue
+      .filter((key) => state.issues[key]!.status === "queued" || state.issues[key]!.status === "in_progress")
+      .map((key) => ({ key, rule: state.issues[key]!.rule, file: state.issues[key]!.file, score: state.issues[key]!.score, factors: toJson(state.issues[key]!.factors), newCode: state.issues[key]!.notes.some((n) => n.startsWith("new code")) })),
+    added,
+    dropped,
+    deferred: state.deferred.length,
+    budget: config.run.maxRepairs,
+    formula: "score = impact × verifiability ÷ risk (impact ×newCodeBoost for new code)"
+  });
   persist(run);
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stages 03-06 for one attempt: Plan → Repair (Tirion) → Verify → Decide, then the draft PR.
+// Stages 03-06 for one attempt: Plan → Repair (Tirion) → Verify → Decide → pull request.
 // ---------------------------------------------------------------------------------------------
 
 interface AttemptContext {
-  setup: SetupResult;
+  baseline: Baseline;
   item: IssueRecord;
   issue: SonarIssue;
   rule?: SonarRule;
@@ -364,24 +495,17 @@ const branchFor = (runId: string, issueKey: string, n: number) => `oracle/${runI
 
 function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepDefinition[] {
   const { config, ports } = run;
-  const project = config.sonar.projectKey;
   const prRepo = prRepoOf(config);
+  const verifyKey = config.sonar.verifyProjectKey;
   const dir = a.attempt.evidenceDir;
   const worktree = join(run.runDir, "worktrees", `${a.item.issueKey}-a${a.attempt.n}`);
-  const sonarBase = a.setup.sonarMainBranch;
-  const baseSha = a.setup.baseline.sha;
+  const baseSha = a.baseline.commit.sha;
   const tirionOf = (ctx: { priorResults: Prior }) => prior<TirionRunSummary>(ctx, "repair")!;
-  const testsEvidence = (ctx: { priorResults: Prior }): TestEvidence | undefined => {
-    const t = prior<TestEvidence & { skipped?: boolean }>(ctx, "tests");
-    if (!t || t.skipped) return undefined;
-    return t;
-  };
   const evidenceOf = (ctx: { priorResults: Prior }): RepairEvidence => {
     const t = tirionOf(ctx);
     const scope = prior<RepairEvidence["diff"]>(ctx, "scope");
-    const tests = testsEvidence(ctx);
-    const branch = prior<ScanEvidence & { skipped?: boolean }>(ctx, "branch-scan");
-    const pr = prior<RepairEvidence["pr"] & { skipped?: boolean }>(ctx, "pr-scan");
+    const tests = prior<TestEvidence & { skipped?: boolean }>(ctx, "tests");
+    const sonar = prior<SonarEvidence & { skipped?: boolean }>(ctx, "verify");
     return {
       tirion: {
         outcome: t.outcome,
@@ -390,20 +514,13 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
         ...(t.claim?.summary ? { claimSummary: t.claim.summary } : {})
       },
       ...(scope ? { diff: scope } : {}),
-      ...(tests ? { tests } : {}),
-      ...(branch && !branch.skipped ? { branchScan: branch } : {}),
-      ...(pr && !pr.skipped ? { pr } : {})
+      ...(tests && !tests.skipped ? { tests } : {}),
+      ...(sonar && !sonar.skipped ? { sonar } : {})
     };
   };
   // Counted attempts before this one (this attempt is already in the list).
   const countedSoFar = a.item.attempts.filter((x) => x.counted && x !== a.attempt).length;
-  const localOk = (ctx: { priorResults: Prior }) => decideLocal(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts).verdict === "pass_local";
   const skipped = (reason: string) => ok({ skipped: true, reason });
-
-  const scanNewIssues = async (scope: { branch?: string; pullRequest?: string }): Promise<ScanEvidence["newIssues"]> => {
-    const found = await ports.sonar.searchIssues({ projectKey: project, ...scope, issueStatuses: ["OPEN", "CONFIRMED"] });
-    return found.issues.map((i) => ({ key: i.key, rule: i.rule, message: i.message, file: componentPath(i.component, project), ...(i.line !== undefined ? { line: i.line } : {}) }));
-  };
 
   return [
     {
@@ -411,7 +528,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepKind: "activity",
       input: { sha: baseSha, branch: a.attempt.branch },
       handler: async () => {
-        await ports.git.addWorktree(a.setup.cloneDir, worktree, a.attempt.branch, baseSha);
+        await ports.git.addWorktree(a.baseline.cloneDir, worktree, a.attempt.branch, baseSha);
         return ok({ worktree });
       }
     },
@@ -420,7 +537,13 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepKind: "activity",
       handler: () => {
         const code = readCode(worktree, a.task.file, a.task.startLine - 4, a.task.endLine + 4);
-        const prompt = renderRepairPrompt(a.task, { ...(a.rule ? { rule: a.rule } : {}), code, testCommand: config.tests.command, previous: a.previous });
+        const prompt = renderRepairPrompt(a.task, {
+          ...(a.rule ? { rule: a.rule } : {}),
+          code,
+          testCommand: config.tests.command,
+          previous: a.previous,
+          knownFailing: a.baseline.tests.failing
+        });
         return ok({ task: a.task, prompt });
       }
     },
@@ -458,50 +581,66 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepId: "tests",
       stepKind: "activity",
       handler: async (ctx) => {
-        if (!localOk(ctx)) return skipped("an earlier check already failed");
+        const blocked = blockedBefore(evidenceOf(ctx), "tests");
+        if (blocked) return skipped(blocked);
+        const baseline = a.baseline.tests;
         if (config.tests.command.length === 0) return ok({ configured: false, ran: false, total: 0, failing: [], baselineFailing: [], newlyFailing: [] } satisfies TestEvidence);
         const result = await withHeartbeat(run, `tests for ${a.item.issueKey}`, () =>
           ports.tests({ command: config.tests.command, cwd: worktree, evidenceDir: dir, label: "repair", timeoutSec: config.tests.timeoutSec })
         );
-        const baseline = a.setup.baselineTests;
         const evidence: TestEvidence = {
           configured: result.configured,
-          ran: result.ran,
-          ...(result.error ? { error: result.error } : !baseline.ran && baseline.configured ? { error: `the baseline test run failed too (${baseline.error ?? "unknown"}), so there is nothing to compare against` } : {}),
+          ran: result.ran && baseline.ran,
+          ...(result.error
+            ? { error: result.error }
+            : !baseline.ran && baseline.configured
+              ? { error: `the baseline test run failed too (${baseline.error ?? "unknown"}), so there is nothing to compare against` }
+              : {}),
           total: result.total,
           failing: result.failing,
           baselineFailing: baseline.failing,
           newlyFailing: result.ran && baseline.ran ? newlyFailing(result, baseline) : []
         };
-        // Without a baseline to compare with, "no new failures" cannot be shown.
-        if (!baseline.ran && baseline.configured) evidence.ran = false;
         return ok(evidence);
       }
     },
     {
-      stepId: "branch-scan",
+      stepId: "verify",
       stepKind: "activity",
       handler: async (ctx) => {
-        if (!config.sonar.preScanBranch) return skipped("pre-push branch analysis is turned off");
-        if (!localOk(ctx)) return skipped("an earlier check already failed");
-        const scan = await withHeartbeat(run, `SonarQube analysis of ${a.attempt.branch}`, () =>
-          ports.scan({ baseDir: worktree, revision: baseSha, scope: { kind: "branch", branch: a.attempt.branch, target: sonarBase }, properties: config.sonar.properties, evidenceDir: join(dir, "branch-scan") })
+        const blocked = blockedBefore(evidenceOf(ctx), "sonar");
+        if (blocked) return skipped(blocked);
+        const scan = await withHeartbeat(run, `SonarQube analysis of the repair of ${a.item.issueKey}`, () =>
+          ports.scan({ projectKey: verifyKey, baseDir: worktree, revision: baseSha, scope: { kind: "main" }, properties: config.sonar.properties, evidenceDir: join(dir, "verify-scan") })
         );
-        if (!scan.ok) return ok({ ok: false, error: scan.error ?? "analysis failed", newIssues: [] });
-        const newIssues = await scanNewIssues({ branch: a.attempt.branch });
-        return ok({ ok: true, analysisId: scan.analysisId, ceTaskId: scan.ceTaskId, executedAt: scan.executedAt, gate: scan.gate?.status, newIssues });
+        if (!scan.ok) return ok({ ok: false, error: scan.error ?? "analysis failed", targetFixed: "unknown", newIssues: [] } satisfies SonarEvidence);
+        const after = await ports.sonar.searchIssues({ projectKey: verifyKey, issueStatuses: ["OPEN", "CONFIRMED"] });
+        writeFileSync(join(dir, "verify-issues.json"), JSON.stringify(after.issues, null, 2), "utf8");
+        if (after.issues.length === 0 && a.baseline.verify.issues.length > 0) {
+          return ok({ ok: false, error: "the analysis of the repair returned no issues at all (the result may not be indexed yet)", analysisId: scan.analysisId, targetFixed: "unknown", newIssues: [] } satisfies SonarEvidence);
+        }
+        const diff = compareIssueSets(a.baseline.verify.issues, after.issues, verifyKey, { rule: a.item.rule, file: a.item.file });
+        return ok({
+          ok: true,
+          ...(scan.analysisId ? { analysisId: scan.analysisId } : {}),
+          ...(a.baseline.verify.analysisId ? { baselineAnalysisId: a.baseline.verify.analysisId } : {}),
+          targetFixed: diff.targetFixed,
+          target: diff.target,
+          newIssues: diff.newIssues,
+          alsoFixed: diff.alsoFixed
+        } satisfies SonarEvidence);
       }
     },
     {
-      stepId: "local-decision",
+      stepId: "decision",
       stepKind: "activity",
-      handler: (ctx) => ok(decideLocal(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts))
+      handler: (ctx) => ok(decide(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts))
     },
     {
       stepId: "commit",
       stepKind: "activity",
       handler: async (ctx) => {
-        if (prior<Decision>(ctx, "local-decision")!.verdict !== "pass_local") return skipped("local checks did not pass");
+        if (prior<Decision>(ctx, "decision")!.verdict !== "accept") return skipped("not verified");
         const message = [
           `fix(${a.item.rule}): ${a.item.message}`.slice(0, 120),
           "",
@@ -535,7 +674,11 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       handler: async (ctx) => {
         if (!prior<{ pushed?: string }>(ctx, "push")?.pushed) return skipped("nothing was pushed");
         const bodyFile = join(dir, "pr-body.md");
-        writeFileSync(bodyFile, renderPrBody({ run: run.state, item: a.item, task: a.task, attempt: a.attempt, tier: a.tier, tirion: tirionOf(ctx), evidence: evidenceOf(ctx), branchScan: prior(ctx, "branch-scan"), sonarHost: config.sonar.hostUrl, projectKey: project, stage: "draft" }), "utf8");
+        writeFileSync(
+          bodyFile,
+          renderPrBody({ run: run.state, baseline: a.baseline, item: a.item, task: a.task, attempt: a.attempt, tier: a.tier, tirion: tirionOf(ctx), evidence: evidenceOf(ctx), decision: prior<Decision>(ctx, "decision")!, verifyProjectKey: verifyKey, sonarHost: config.sonar.hostUrl }),
+          "utf8"
+        );
         const pr = await ports.github.openPullRequest({
           repo: prRepo,
           head: a.attempt.branch,
@@ -545,59 +688,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
           draft: config.github.draftPrs,
           labels: config.github.labels
         });
-        return ok(pr);
-      }
-    },
-    {
-      stepId: "pr-scan",
-      stepKind: "activity",
-      handler: async (ctx) => {
-        const pr = prior<{ number?: number; skipped?: boolean }>(ctx, "pr");
-        if (!pr?.number) return skipped("no pull request");
-        const key = String(pr.number);
-        const scan = await withHeartbeat(run, `SonarQube analysis of PR #${key}`, () =>
-          ports.scan({ baseDir: worktree, revision: prior<{ commit: string }>(ctx, "commit")!.commit, scope: { kind: "pullRequest", key, branch: a.attempt.branch, base: sonarBase }, properties: config.sonar.properties, evidenceDir: join(dir, "pr-scan") })
-        );
-        if (!scan.ok) return ok({ ok: false, error: scan.error ?? "analysis failed", newIssues: [], targetFixed: "unknown" });
-        const newIssues = await scanNewIssues({ pullRequest: key });
-        let targetFixed: boolean | "unknown" = "unknown";
-        let targetCheck = "";
-        try {
-          const fixed = await ports.sonar.searchIssues({ projectKey: project, fixedInPullRequest: key, issues: [a.item.issueKey] });
-          targetFixed = fixed.issues.some((i) => i.key === a.item.issueKey);
-          targetCheck = `api/issues/search?fixedInPullRequest=${key}&issues=${a.item.issueKey} returned ${fixed.issues.length} issue(s)`;
-        } catch (error) {
-          targetCheck = `fixedInPullRequest could not be checked: ${(error as Error).message}`;
-        }
-        return ok({ ok: true, analysisId: scan.analysisId, ceTaskId: scan.ceTaskId, executedAt: scan.executedAt, gate: scan.gate?.status, newIssues, targetFixed, targetCheck });
-      }
-    },
-    {
-      stepId: "final-decision",
-      stepKind: "activity",
-      handler: (ctx) => {
-        const local = prior<Decision>(ctx, "local-decision")!;
-        if (local.verdict !== "pass_local") return ok(local);
-        return ok(decideFinal(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts));
-      }
-    },
-    {
-      stepId: "pr-finalize",
-      stepKind: "activity",
-      handler: async (ctx) => {
-        const pr = prior<{ number?: number }>(ctx, "pr");
-        if (!pr?.number) return skipped("no pull request");
-        const decision = prior<Decision>(ctx, "final-decision")!;
-        const commentFile = join(dir, "pr-verdict.md");
-        writeFileSync(commentFile, renderPrVerdictComment({ decision, prScan: prior(ctx, "pr-scan"), runId: run.state.runId }), "utf8");
-        await ports.github.commentPullRequest(prRepo, pr.number, commentFile);
-        if (decision.verdict === "accept") {
-          if (config.github.draftPrs) await ports.github.markReady(prRepo, pr.number);
-          return ok({ finalState: "ready" });
-        }
-        if (decision.verdict === "escalate") return ok({ finalState: "draft" });
-        await ports.github.closePullRequest(prRepo, pr.number, `O.R.A.C.L.E closed this attempt: ${decision.reasons.join("; ")}`);
-        return ok({ finalState: "closed" });
+        return ok({ ...pr, finalState: config.github.draftPrs ? "draft" : "ready" });
       }
     }
   ];
@@ -631,18 +722,15 @@ function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochRec
     };
     if (t.model) attempt.model = t.model;
   }
-  const decision = result<Decision>("final-decision") ?? result<Decision>("local-decision");
+  const decision = result<Decision>("decision");
   if (decision) attempt.decision = decision;
   const commit = result<{ commit?: string }>("commit");
   if (commit?.commit) attempt.commit = commit.commit;
-  const branchScan = result<{ analysisId?: string }>("branch-scan");
-  if (branchScan?.analysisId) attempt.branchAnalysisId = branchScan.analysisId;
-  const prScan = result<{ analysisId?: string }>("pr-scan");
-  if (prScan?.analysisId) attempt.prAnalysisId = prScan.analysisId;
-  const pr = result<{ number?: number; url?: string; createdAt?: string }>("pr");
-  if (pr?.number && pr.url) attempt.pr = { number: pr.number, url: pr.url, createdAt: pr.createdAt ?? "" };
-  const finalize = result<{ finalState?: "ready" | "closed" | "draft" }>("pr-finalize");
-  if (attempt.pr && finalize?.finalState) attempt.pr.finalState = finalize.finalState;
+  const verify = result<{ analysisId?: string; baselineAnalysisId?: string }>("verify");
+  if (verify?.analysisId) attempt.verifyAnalysisId = verify.analysisId;
+  if (verify?.baselineAnalysisId) attempt.verifyBaselineAnalysisId = verify.baselineAnalysisId;
+  const pr = result<{ number?: number; url?: string; createdAt?: string; finalState?: "ready" | "draft" }>("pr");
+  if (pr?.number && pr.url) attempt.pr = { number: pr.number, url: pr.url, createdAt: pr.createdAt ?? "", ...(pr.finalState ? { finalState: pr.finalState } : {}) };
 }
 
 function evidenceSummary(receipt: OmegaDurableTaskEpochReceipt): RepairEvidence | undefined {
@@ -654,10 +742,8 @@ function evidenceSummary(receipt: OmegaDurableTaskEpochReceipt): RepairEvidence 
   if (scope) evidence.diff = scope;
   const tests = result<TestEvidence & { skipped?: boolean }>("tests");
   if (tests && !tests.skipped) evidence.tests = tests;
-  const branch = result<ScanEvidence & { skipped?: boolean }>("branch-scan");
-  if (branch && !branch.skipped) evidence.branchScan = branch;
-  const pr = result<RepairEvidence["pr"] & { skipped?: boolean }>("pr-scan");
-  if (pr && !pr.skipped) evidence.pr = pr;
+  const sonar = result<SonarEvidence & { skipped?: boolean }>("verify");
+  if (sonar && !sonar.skipped) evidence.sonar = sonar;
   return evidence;
 }
 
@@ -670,7 +756,7 @@ async function runAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     journal,
     claimLeaseMs: CLAIM_LEASE_MS,
     ...(takeOver.length > 0 ? { takeOverStepIds: takeOver } : {}),
-    metadata: { runId: run.state.runId, issueKey: a.item.issueKey, attempt: a.attempt.n, tier: a.tier.name }
+    metadata: { runId: run.state.runId, issueKey: a.item.issueKey, attempt: a.attempt.n, tier: a.tier.name, baseline: a.baseline.epoch }
   });
   for (const step of receipt.steps) {
     const r = step.result as Record<string, unknown> | undefined;
@@ -693,188 +779,252 @@ function summariseStep(stepId: string, r: Record<string, unknown> | undefined): 
   if (r.skipped) return { skipped: String(r.reason ?? "") };
   switch (stepId) {
     case "repair":
-      return toJson({ outcome: r.outcome, exitCode: r.exitCode, sessionId: r.sessionId, model: r.model, provider: r.provider, modelSteps: r.modelSteps, providerRequests: r.providerRequests, tokens: r.tokens, durationMs: r.durationMs, claimFixed: (r.claim as { fixed?: boolean } | undefined)?.fixed });
+      return toJson({ outcome: r.outcome, exitCode: r.exitCode, sessionId: r.sessionId, model: r.model, provider: r.provider, modelSteps: r.modelSteps, providerRequests: r.providerRequests, tokens: r.tokens, durationMs: r.durationMs, claimFixed: (r.claim as { fixed?: boolean } | undefined)?.fixed, detail: r.detail });
     case "scope":
       return toJson({ files: r.files, added: r.added, removed: r.removed, violations: r.violations });
     case "tests":
       return toJson({ ran: r.ran, total: r.total, failing: (r.failing as unknown[] | undefined)?.length, newlyFailing: r.newlyFailing, error: r.error });
-    case "branch-scan":
-    case "pr-scan":
-      return toJson({ ok: r.ok, analysisId: r.analysisId, ceTaskId: r.ceTaskId, executedAt: r.executedAt, gate: r.gate, newIssues: (r.newIssues as unknown[] | undefined)?.length, targetFixed: r.targetFixed, targetCheck: r.targetCheck, error: r.error });
-    case "local-decision":
-    case "final-decision":
+    case "verify":
+      return toJson({ ok: r.ok, analysisId: r.analysisId, baselineAnalysisId: r.baselineAnalysisId, targetFixed: r.targetFixed, target: r.target, newIssues: r.newIssues, alsoFixed: r.alsoFixed, error: r.error });
+    case "decision":
       return toJson({ verdict: r.verdict, failed: r.failed, unchecked: r.unchecked, reasons: r.reasons });
     case "commit":
       return toJson({ commit: r.commit });
     case "push":
       return toJson({ pushed: r.pushed, repo: r.repo });
     case "pr":
-      return toJson({ number: r.number, url: r.url, createdAt: r.createdAt });
-    case "pr-finalize":
-      return toJson({ finalState: r.finalState });
+      return toJson({ number: r.number, url: r.url, createdAt: r.createdAt, finalState: r.finalState });
     default:
       return {};
   }
 }
 
 // ---------------------------------------------------------------------------------------------
-// The repair loop.
+// The loop: re-sync when due, pick the best queued issue, make one attempt, repeat.
 // ---------------------------------------------------------------------------------------------
 
-export async function repairLoop(run: RunContext, journal: FileOmegaDurableTaskJournalStore, setup: SetupResult): Promise<void> {
+/** Re-fetches the base branch; when it moved, pins, tests and analyses the new commit. */
+async function resync(run: RunContext, journal: FileOmegaDurableTaskJournalStore, current: Baseline): Promise<Baseline | undefined> {
   const { config, state, ports } = run;
-  const issuesByKey = new Map(setup.issues.map((i) => [i.key, i]));
+  state.lastSyncAt = ports.now().toISOString();
+  persist(run);
+  let tip: { sha: string; subject: string };
+  try {
+    tip = await ports.git.fetchBaseline(current.cloneDir, config.target.baseBranch);
+  } catch (error) {
+    run.ledger.append("sync.failed", { error: (error as Error).message.slice(0, 300) });
+    return undefined;
+  }
+  if (tip.sha === current.commit.sha) {
+    run.ledger.append("sync.checked", { sha: tip.sha, changed: false });
+    return undefined;
+  }
+  run.ledger.append("sync.new_commits", { from: current.commit.sha, to: tip.sha, subject: tip.subject });
+  try {
+    const epoch = await nextBaselineEpoch(journal);
+    const next = await pinBaseline(run, journal, epoch);
+    recordBaseline(run, next);
+    mergeQueue(run, next);
+    await ports.git.removeWorktree(current.cloneDir, current.baselineDir, `oracle/${state.runId}/${current.epoch}`).catch(() => undefined);
+    return next;
+  } catch (error) {
+    run.ledger.append("sync.failed", { to: tip.sha, error: (error as Error).message.slice(0, 500), note: "keeping the previous baseline" });
+    return undefined;
+  }
+}
+
+/** The issue to work on next: one with an attempt under way, else the best-scored queued one. */
+function nextItem(state: RunState): IssueRecord | undefined {
+  const open = state.queue.map((k) => state.issues[k]!).filter((i) => i && (i.status === "queued" || i.status === "in_progress"));
+  return open.find((i) => i.status === "in_progress") ?? [...open].sort((x, y) => y.score - x.score)[0];
+}
+
+export async function repairLoop(run: RunContext, journal: FileOmegaDurableTaskJournalStore, initial: Baseline): Promise<void> {
+  const { config, state, ports } = run;
+  let current = initial;
   const rules = new Map<string, SonarRule | undefined>();
   const pace = pacingSeconds(config.run);
-  run.ledger.append("loop.started", { queued: state.queue.length, pacingSeconds: pace, deadline: state.deadline, tiers: config.tirion.providers.map((t) => `${t.name} (${t.providerProfile}/${t.model})`) });
+  const syncEvery = config.run.resyncMinutes * 60_000;
+  run.ledger.append("loop.started", {
+    queued: state.queue.length,
+    pacingSeconds: pace,
+    resyncMinutes: config.run.resyncMinutes,
+    deadline: state.deadline,
+    verifyProject: config.sonar.verifyProjectKey,
+    tiers: config.tirion.providers.map((t) => `${t.name} (${t.providerProfile}/${t.model})`)
+  });
 
-  for (const key of state.queue) {
-    const item = state.issues[key]!;
-    if (item.status !== "queued" && item.status !== "in_progress") continue;
-    const issue = issuesByKey.get(key);
+  for (;;) {
+    if (run.stop.requested) return;
+    if (ports.now() >= new Date(state.deadline)) {
+      run.stop.requested = true;
+      run.stop.reason = "the run's time limit was reached";
+      return;
+    }
+    const syncDue = syncEvery > 0 && (!state.lastSyncAt || ports.now().getTime() - Date.parse(state.lastSyncAt) >= syncEvery);
+    const item = nextItem(state);
+    if (syncDue && !item?.attempts.some((a) => !a.endedAt)) {
+      const updated = await resync(run, journal, current);
+      if (updated) current = updated;
+      continue;
+    }
+    if (!item) {
+      if (syncEvery > 0) {
+        const nextSync = new Date(Date.parse(state.lastSyncAt ?? ports.now().toISOString()) + syncEvery);
+        await waitUntil(run, nextSync, "every queued issue is handled: waiting for new commits on the base branch");
+        continue;
+      }
+      run.stop.reason = "every queued issue was handled";
+      return;
+    }
+    const issue = current.issues.find((i) => i.key === item.issueKey);
     if (!issue) {
-      item.status = "escalated";
-      item.finalReasons = ["the issue is no longer in the baseline analysis"];
+      item.status = "not_reached";
+      item.finalReasons = [`no longer reported at ${current.commit.sha.slice(0, 12)}`];
+      persist(run);
       continue;
     }
     if (!rules.has(issue.rule)) rules.set(issue.rule, await ports.sonar.rule(issue.rule));
-    const rule = rules.get(issue.rule);
-    const ranked = { issue, file: item.file, scopeFiles: item.scopeFiles, effortMinutes: 0, worstSeverity: item.severity, qualities: item.qualities, score: item.score, factors: item.factors, notes: item.notes };
-    const task = planRepair(ranked, rule, config);
+    await oneAttempt(run, journal, current, item, issue, rules.get(issue.rule), pace);
+  }
+}
 
-    while (item.status === "queued" || item.status === "in_progress") {
-      if (run.stop.requested) return;
-      if (ports.now() >= new Date(state.deadline)) {
-        run.stop.requested = true;
-        run.stop.reason = "the run's time limit was reached";
-        return;
-      }
-      const counted = item.attempts.filter((x) => x.counted).length;
-      const uncounted = item.attempts.filter((x) => !x.counted).length;
-      const infraErrors = item.attempts.filter((x) => x.interrupted?.startsWith("error")).length;
-      if (uncounted >= MAX_UNCOUNTED_ATTEMPTS || infraErrors >= MAX_INFRA_ERRORS) {
-        item.status = "escalated";
-        item.finalReasons = [infraErrors >= MAX_INFRA_ERRORS ? "repeated infrastructure errors while repairing (see the evidence log)" : "no model provider could take the repair"];
-        persist(run);
-        break;
-      }
+/** One attempt at one issue (or a wait for pacing / a model tier). Updates the item's status. */
+async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalStore, baseline: Baseline, item: IssueRecord, issue: SonarIssue, rule: SonarRule | undefined, pace: number): Promise<void> {
+  const { config, state, ports } = run;
+  const key = item.issueKey;
+  const ranked = { issue, file: item.file, scopeFiles: item.scopeFiles, effortMinutes: 0, worstSeverity: item.severity, qualities: item.qualities, score: item.score, factors: item.factors, notes: item.notes };
+  const task = planRepair(ranked, rule, config);
+  const counted = item.attempts.filter((x) => x.counted).length;
+  const uncounted = item.attempts.filter((x) => !x.counted).length;
+  const infraErrors = item.attempts.filter((x) => x.interrupted?.startsWith("error")).length;
+  if (uncounted >= MAX_UNCOUNTED_ATTEMPTS || infraErrors >= MAX_INFRA_ERRORS) {
+    item.status = "escalated";
+    item.finalReasons = [infraErrors >= MAX_INFRA_ERRORS ? `repeated infrastructure errors while repairing: ${item.attempts.at(-1)?.interrupted ?? "see the evidence log"}` : "no model provider could take the repair"];
+    persist(run);
+    return;
+  }
 
-      // Resume an attempt that a crash interrupted, or start the next one.
-      const open = item.attempts.find((x) => !x.endedAt);
-      let attempt: AttemptRecord;
-      let tier: ProviderTier;
-      let takeOver: string[] = [];
-      let pacingBefore: string | undefined = state.lastRepairStartAt;
-      if (open) {
-        attempt = open;
-        tier = config.tirion.providers.find((t) => t.name === open.tier) ?? config.tirion.providers[0]!;
-        const plan = await planOmegaDurableTaskRecovery({ taskId: `repair:${key}`, epochId: open.epochId, journal, staleAfterMs: 0 });
-        const unsafe = [...(plan.unsafeStartedStepIds ?? [])];
-        if (unsafe.includes("repair")) {
-          open.endedAt = ports.now().toISOString();
-          open.counted = false;
-          open.interrupted = "interrupted: the run stopped while Tirion was repairing; the attempt is abandoned rather than re-run";
-          run.ledger.append("attempt.interrupted", { issue: key, attempt: open.n, reason: open.interrupted });
-          await ports.git.removeWorktree(setup.cloneDir, join(run.runDir, "worktrees", `${key}-a${open.n}`), open.branch);
-          persist(run);
-          continue;
-        }
-        takeOver = unsafe;
-        run.ledger.append("attempt.resumed", { issue: key, attempt: open.n, recovery: plan.decision, takeOver });
-      } else {
-        // Pace the run, then pick a model tier.
-        const notBefore = nextRepairNotBefore(state.lastRepairStartAt ? new Date(state.lastRepairStartAt) : undefined, pace);
-        if (notBefore && notBefore > ports.now()) {
-          await waitUntil(run, notBefore, "pacing: spreading repairs across the run");
-          continue;
-        }
-        const choice = chooseTier(config.tirion.providers, state.providers, ports.now());
-        if (choice.kind === "wait") {
-          await waitUntil(run, choice.until, `every model tier is resting: ${choice.reason}`);
-          continue;
-        }
-        if (choice.kind === "none") {
-          run.stop.requested = true;
-          run.stop.reason = `no model provider is usable: ${choice.reason}`;
-          return;
-        }
-        tier = choice.tier;
-        const n = item.attempts.length + 1;
-        attempt = {
-          n,
-          epochId: `attempt-${n}`,
-          counted: true,
-          tier: tier.name,
-          startedAt: ports.now().toISOString(),
-          branch: branchFor(state.runId, key, n),
-          evidenceDir: join(run.runDir, "attempts", key, `a${n}`)
-        };
-        item.attempts.push(attempt);
-        item.status = "in_progress";
-        pacingBefore = state.lastRepairStartAt;
-        state.lastRepairStartAt = attempt.startedAt;
-        persist(run);
-        run.ledger.append("attempt.started", { issue: key, rule: item.rule, file: item.file, attempt: n, countedAttempt: counted + 1, maxAttempts: task.maxAttempts, tier: tier.name, model: tier.model, branch: attempt.branch });
-      }
-
-      const previous: PreviousAttempt[] = item.attempts
-        .filter((x) => x !== attempt && x.decision && x.counted)
-        .map((x) => ({ attempt: x.n, outcome: x.decision!.verdict, reasons: x.decision!.reasons }));
-      let receipt: OmegaDurableTaskEpochReceipt;
-      try {
-        receipt = await runAttempt(run, journal, { setup, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous }, takeOver);
-      } catch (error) {
-        receipt = { status: "failed", steps: [], summary: (error as Error).message } as unknown as OmegaDurableTaskEpochReceipt;
-      }
-      absorbReceipt(attempt, receipt);
-      const evidence = evidenceSummary(receipt);
-      if (evidence) attempt.evidence = evidence;
-      attempt.endedAt = ports.now().toISOString();
-
-      // Provider bookkeeping.
-      const t = receipt.steps.find((s) => s.stepId === "repair" && s.status === "succeeded")?.result as TirionRunSummary | undefined;
-      if (t) {
-        const kind = t.outcome === "quota" || t.outcome === "provider_unavailable" || t.outcome === "config_error" ? t.outcome : t.outcome === "success" || t.outcome === "invalid_output" ? "success" : "other";
-        const note = recordTierOutcome(tier, state.providers, kind, t.providerRequests ?? t.modelSteps ?? 0, ports.now(), t.detail);
-        if (kind !== "success" && kind !== "other") run.ledger.append("provider.status", { tier: tier.name, note });
-      }
-
-      if (receipt.status !== "succeeded") {
-        const failed = receipt.steps.find((s) => s.status === "failed");
-        attempt.counted = false;
-        attempt.interrupted = `error at step ${failed?.stepId ?? "?"}: ${failed?.error ?? receipt.summary}`;
-        run.ledger.append("attempt.error", { issue: key, attempt: attempt.n, reason: attempt.interrupted });
-      } else {
-        const decision = attempt.decision!;
-        if (decision.verdict === "provider_retry") {
-          attempt.counted = false;
-          // The provider failed before doing the work: the next tier may start without a pacing wait.
-          if (pacingBefore === undefined) delete state.lastRepairStartAt;
-          else state.lastRepairStartAt = pacingBefore;
-        }
-        run.ledger.append("attempt.finished", { issue: key, attempt: attempt.n, verdict: decision.verdict, failed: decision.failed, unchecked: decision.unchecked, reasons: decision.reasons, pr: attempt.pr ? toJson(attempt.pr) : null });
-        if (decision.verdict === "accept") {
-          item.status = "verified";
-          item.finalReasons = decision.reasons;
-        } else if (decision.verdict === "reject") {
-          item.status = "rejected";
-          item.finalReasons = decision.reasons;
-        } else if (decision.verdict === "escalate") {
-          item.status = "escalated";
-          item.finalReasons = decision.reasons;
-        }
-      }
-      // A pushed branch lives on in its PR; the local worktree is no longer needed.
-      await ports.git.removeWorktree(setup.cloneDir, join(run.runDir, "worktrees", `${key}-a${attempt.n}`), attempt.branch).catch(() => undefined);
+  // Resume an attempt that a crash interrupted, or start the next one.
+  const open = item.attempts.find((x) => !x.endedAt);
+  let attempt: AttemptRecord;
+  let tier: ProviderTier;
+  let takeOver: string[] = [];
+  let pacingBefore: string | undefined = state.lastRepairStartAt;
+  let attemptBaseline = baseline;
+  if (open) {
+    attempt = open;
+    tier = config.tirion.providers.find((t) => t.name === open.tier) ?? config.tirion.providers[0]!;
+    const plan = await planOmegaDurableTaskRecovery({ taskId: `repair:${key}`, epochId: open.epochId, journal, staleAfterMs: 0 });
+    const unsafe = [...(plan.unsafeStartedStepIds ?? [])];
+    if (unsafe.includes("repair") || open.baselineSha !== baseline.commit.sha) {
+      open.endedAt = ports.now().toISOString();
+      open.counted = false;
+      open.interrupted = unsafe.includes("repair")
+        ? "interrupted: the run stopped while Tirion was repairing; the attempt is abandoned rather than re-run"
+        : "interrupted: the attempt's baseline is no longer current";
+      run.ledger.append("attempt.interrupted", { issue: key, attempt: open.n, reason: open.interrupted });
+      await ports.git.removeWorktree(baseline.cloneDir, join(run.runDir, "worktrees", `${key}-a${open.n}`), open.branch);
       persist(run);
+      return;
+    }
+    takeOver = unsafe;
+    attemptBaseline = baseline;
+    run.ledger.append("attempt.resumed", { issue: key, attempt: open.n, recovery: plan.decision, takeOver });
+  } else {
+    // Pace the run, then pick a model tier.
+    const notBefore = nextRepairNotBefore(state.lastRepairStartAt ? new Date(state.lastRepairStartAt) : undefined, pace);
+    if (notBefore && notBefore > ports.now()) {
+      await waitUntil(run, notBefore, "pacing: spreading repairs across the run");
+      return;
+    }
+    const choice = chooseTier(config.tirion.providers, state.providers, ports.now());
+    if (choice.kind === "wait") {
+      await waitUntil(run, choice.until, `every model tier is resting: ${choice.reason}`);
+      return;
+    }
+    if (choice.kind === "none") {
+      run.stop.requested = true;
+      run.stop.reason = `no model provider is usable: ${choice.reason}`;
+      return;
+    }
+    tier = choice.tier;
+    const n = item.attempts.length + 1;
+    attempt = {
+      n,
+      epochId: `attempt-${n}`,
+      counted: true,
+      tier: tier.name,
+      startedAt: ports.now().toISOString(),
+      branch: branchFor(state.runId, key, n),
+      evidenceDir: join(run.runDir, "attempts", key, `a${n}`),
+      baselineEpoch: baseline.epoch,
+      baselineSha: baseline.commit.sha
+    };
+    item.attempts.push(attempt);
+    item.status = "in_progress";
+    state.lastRepairStartAt = attempt.startedAt;
+    persist(run);
+    run.ledger.append("attempt.started", { issue: key, rule: item.rule, file: item.file, attempt: n, countedAttempt: counted + 1, maxAttempts: task.maxAttempts, tier: tier.name, model: tier.model, branch: attempt.branch, baseline: baseline.epoch, baselineSha: baseline.commit.sha });
+  }
+
+  const previous: PreviousAttempt[] = item.attempts
+    .filter((x) => x !== attempt && x.decision && x.counted)
+    .map((x) => ({ attempt: x.n, outcome: x.decision!.verdict, reasons: x.decision!.reasons }));
+  let receipt: OmegaDurableTaskEpochReceipt;
+  try {
+    receipt = await runAttempt(run, journal, { baseline: attemptBaseline, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous }, takeOver);
+  } catch (error) {
+    receipt = { status: "failed", steps: [], summary: (error as Error).message } as unknown as OmegaDurableTaskEpochReceipt;
+  }
+  absorbReceipt(attempt, receipt);
+  const evidence = evidenceSummary(receipt);
+  if (evidence) attempt.evidence = evidence;
+  attempt.endedAt = ports.now().toISOString();
+
+  // Provider bookkeeping.
+  const t = receipt.steps.find((s) => s.stepId === "repair" && s.status === "succeeded")?.result as TirionRunSummary | undefined;
+  if (t) {
+    const kind = t.outcome === "quota" || t.outcome === "provider_unavailable" || t.outcome === "config_error" ? t.outcome : t.outcome === "success" || t.outcome === "invalid_output" ? "success" : "other";
+    const note = recordTierOutcome(tier, state.providers, kind, t.providerRequests ?? t.modelSteps ?? 0, ports.now(), t.detail);
+    if (kind !== "success" && kind !== "other") run.ledger.append("provider.status", { tier: tier.name, note });
+  }
+
+  if (receipt.status !== "succeeded") {
+    const failed = receipt.steps.find((s) => s.status === "failed");
+    attempt.counted = false;
+    attempt.interrupted = `error at step ${failed?.stepId ?? "?"}: ${failed?.error ?? receipt.summary}`;
+    run.ledger.append("attempt.error", { issue: key, attempt: attempt.n, reason: attempt.interrupted });
+  } else {
+    const decision = attempt.decision!;
+    if (decision.verdict === "provider_retry") {
+      attempt.counted = false;
+      // The provider failed before doing the work: the next tier may start without a pacing wait.
+      if (pacingBefore === undefined) delete state.lastRepairStartAt;
+      else state.lastRepairStartAt = pacingBefore;
+    }
+    run.ledger.append("attempt.finished", { issue: key, attempt: attempt.n, verdict: decision.verdict, failed: decision.failed, unchecked: decision.unchecked, reasons: decision.reasons, pr: attempt.pr ? toJson(attempt.pr) : null });
+    if (decision.verdict === "accept") {
+      item.status = attempt.pr ? "verified" : "escalated";
+      item.finalReasons = attempt.pr ? decision.reasons : [...decision.reasons, "verified, but the pull request could not be opened"];
+    } else if (decision.verdict === "reject") {
+      item.status = "rejected";
+      item.finalReasons = decision.reasons;
+    } else if (decision.verdict === "escalate") {
+      item.status = "escalated";
+      item.finalReasons = decision.reasons;
     }
   }
+  // A pushed branch lives on in its PR; the local worktree is no longer needed.
+  await ports.git.removeWorktree(baseline.cloneDir, join(run.runDir, "worktrees", `${key}-a${attempt.n}`), attempt.branch).catch(() => undefined);
+  persist(run);
 }
 
 /** Marks every issue that never got a final verdict, at the end of the run. */
 export function closeOut(run: RunContext, reason: string): void {
   for (const key of run.state.queue) {
-    const item = run.state.issues[key]!;
+    const item = run.state.issues[key];
+    if (!item) continue;
     if (item.status === "queued") {
       item.status = "not_reached";
       item.finalReasons = [reason];

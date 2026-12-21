@@ -19,7 +19,7 @@ import { SonarClient } from "../sonar/client.ts";
 import { stableStringify, toJson } from "../util/json.ts";
 import { keepAwake } from "../util/awake.ts";
 import { run as runProcess } from "../util/proc.ts";
-import { closeOut, discover, recordDiscovery, repairLoop, type RunContext } from "./night.ts";
+import { closeOut, mergeQueue, nextBaselineEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
 import { realPorts, type Ports } from "./ports.ts";
 import { loadState, newRunId, saveState, type RunState } from "./state.ts";
 
@@ -72,6 +72,14 @@ export async function preflight(config: OracleConfig, env: NodeJS.ProcessEnv = p
       const project = await client.get<{ components?: { key: string; visibility?: string }[] }>("projects/search", { organization: config.sonar.organization, projects: config.sonar.projectKey });
       const found = project.components?.find((c) => c.key === config.sonar.projectKey);
       add("SonarQube project", Boolean(found), found ? `${config.sonar.projectKey} (${found.visibility ?? "?"}); automatic analysis must be OFF for scans to work` : `${config.sonar.projectKey} not found in ${config.sonar.organization}: create it (Analysis Method: manual/CI)`);
+      const verify = await client.get<{ components?: { key: string; visibility?: string }[] }>("projects/search", { organization: config.sonar.organization, projects: config.sonar.verifyProjectKey });
+      const vp = verify.components?.find((c) => c.key === config.sonar.verifyProjectKey);
+      add(
+        "verification project",
+        !vp || vp.visibility === "public",
+        vp ? `${vp.key} (${vp.visibility ?? "?"})${vp.visibility === "public" ? "" : ": must be public"}` : `${config.sonar.verifyProjectKey} will be created as a public project on first use`,
+        Boolean(vp && vp.visibility !== "public")
+      );
     } catch (error) {
       add("SonarQube reachable", false, (error as Error).message);
     }
@@ -128,6 +136,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
       configFingerprint: configFingerprint(config),
       environment: {},
       target: { repo: config.target.repo, prRepo: prRepoOf(config), baseBranch: config.target.baseBranch, projectKey: config.sonar.projectKey },
+      baselines: [],
       queue: [],
       issues: {},
       deferred: [],
@@ -224,11 +233,15 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
 
   const journal = new FileOmegaDurableTaskJournalStore(join(runDir, "journal.jsonl"));
   try {
-    const setup = await discover(ctx, journal);
-    recordDiscovery(ctx, setup);
-    print(`baseline ${setup.baseline.sha.slice(0, 12)}: ${setup.issues.length} open issues, ${state.queue.length} queued, ${state.deferred.length} deferred`);
+    // A resumed run replays its newest pinned baseline from the journal; a new run pins baseline-1.
+    const epoch = state.baselines.at(-1)?.epoch ?? (await nextBaselineEpoch(journal));
+    const baseline = await pinBaseline(ctx, journal, epoch);
+    const first = state.baselines.length === 0;
+    recordBaseline(ctx, baseline);
+    if (first) mergeQueue(ctx, baseline);
+    print(`baseline ${baseline.commit.sha.slice(0, 12)}: ${baseline.issues.length} open issues, ${state.queue.length} queued, ${state.deferred.length} deferred`);
     await ports.github.ensureLabels(prRepoOf(config), config.github.labels).catch(() => undefined);
-    await repairLoop(ctx, journal, setup);
+    await repairLoop(ctx, journal, baseline);
     if (!ctx.stop.requested) ctx.stop.reason = "every queued issue was handled";
   } catch (error) {
     ctx.stop.reason = `of an error: ${(error as Error).message}`;

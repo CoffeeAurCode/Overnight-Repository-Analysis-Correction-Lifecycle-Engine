@@ -132,6 +132,34 @@ export class SonarClient {
     }
   }
 
+  /** A form-encoded POST (the Web API's write convention). Used only to create the scratch project. */
+  async post<T>(path: string, form: Record<string, string>): Promise<T | undefined> {
+    const url = `${this.hostUrl}/api/${path}`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { ...(this.options.token ? { Authorization: `Bearer ${this.options.token}` } : {}), "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(form).toString()
+    });
+    const text = await response.text();
+    if (!response.ok) throw new SonarApiError(`SonarQube ${path} answered ${response.status} ${response.statusText}: ${text.slice(0, 400)}`, response.status);
+    return text ? (JSON.parse(text) as T) : undefined;
+  }
+
+  /**
+   * Makes sure the verification ("scratch") project exists, as a PUBLIC project: on the Free plan
+   * public projects are unlimited, while private ones count against a 50k-line limit.
+   */
+  async ensureProject(key: string, name: string): Promise<{ created: boolean; visibility?: string }> {
+    const found = await this.get<{ components?: { key: string; visibility?: string }[] }>("projects/search", { organization: this.options.organization, projects: key });
+    const existing = found.components?.find((c) => c.key === key);
+    if (existing) {
+      if (existing.visibility && existing.visibility !== "public") throw new SonarApiError(`the verification project ${key} exists but is ${existing.visibility}; make it public or choose another sonar.verifyProjectKey`, 0);
+      return { created: false, visibility: existing.visibility ?? "public" };
+    }
+    await this.post("projects/create", { organization: this.options.organization, project: key, name, visibility: "public" });
+    return { created: true, visibility: "public" };
+  }
+
   /** Every issue matching the filter, across pages (500 per page). */
   async searchIssues(filter: {
     projectKey: string;
@@ -152,6 +180,8 @@ export class SonarClient {
         organization: this.options.organization,
         branch: filter.branch,
         pullRequest: filter.pullRequest,
+        // Note: SonarQube Cloud silently ignores fixedInPullRequest (checked 2026-12-21: a non-existent
+        // PR id returned every issue), so O.R.A.C.L.E never relies on it.
         fixedInPullRequest: filter.fixedInPullRequest,
         issues: filter.issues?.join(","),
         issueStatuses: filter.issueStatuses?.join(","),
