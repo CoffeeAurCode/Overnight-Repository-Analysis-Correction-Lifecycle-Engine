@@ -17,13 +17,17 @@ const HELP = `O.R.A.C.L.E ${ORACLE_VERSION}: Overnight Repository Analysis Corre
 Usage:
   oracle doctor   [--config <file>]          check everything a run needs, spending nothing
   oracle run      [--config <file>] [--plain]  start a run; the terminal becomes its live dashboard
-  oracle resume   [<run folder>] [--config ..]  continue a run that crashed or was stopped hard (default: the latest)
+  oracle resume   [<run folder>] [--config ..]  continue a paused or crashed run where it was (default: the latest)
   oracle status   <run folder>               what a run is doing right now, in a few lines
   oracle watch    <run folder> [--plain]     the same dashboard for a run in another terminal
   oracle replay   <run folder> [--speed <n>] play a past run back in the dashboard (default 60x)
-  oracle stop     <run folder>               ask a running run to finish its current step and report
+  oracle pause    [<run folder>]             pause a run from another terminal (default: the latest)
+  oracle stop     <run folder>               ask a running run to finish its current fix and report
   oracle report   <run folder> [--config ..]  rewrite report.md / report.html from the run's records
   oracle verify-log <run folder | events.jsonl>  recompute the evidence log's hash chain
+
+In the dashboard, Ctrl+P pauses: the run stops at once and "oracle resume" goes on from the same
+point. Ctrl+C quits: the current fix is finished, the report is written and the run is over.
 
 --plain prints simple log lines instead of the dashboard (--verbose adds heartbeats). That is also
 what you get when the output is not a terminal, for example when it goes to a file.
@@ -81,11 +85,12 @@ async function runNight(options: StartOptions, args: string[]): Promise<RunState
       print: () => undefined,
       observe: {
         console: null,
-        attach: ({ runDir, issue }) => {
+        attach: ({ runDir, issue, pause }) => {
           const feed = new NightFeed({ runDir, issue });
           dashboard = new Dashboard({
             feed,
             runDir: () => runDir,
+            onPause: () => pause("Ctrl+P"),
             onInterrupt: () => {
               // The run installs its own handler once there is work to finish; before that, just leave.
               if (process.listenerCount("SIGINT") > 0) process.emit("SIGINT", "SIGINT");
@@ -131,7 +136,7 @@ async function follow(dir: string, speed: number): Promise<number> {
         feed.apply(entry);
       }
     } else {
-      for (let seen = 0; !feed.finished && !feed.killed; ) {
+      for (let seen = 0; !feed.finished && !feed.killed && !feed.paused; ) {
         const entries = readEvents(file);
         for (const entry of entries.slice(seen)) feed.apply(entry);
         seen = entries.length;
@@ -184,6 +189,13 @@ export async function main(argv: string[]): Promise<number> {
         const dir = positional(rest)[0] ?? latestUnfinished(config.run.workDir);
         if (!dir) throw new ConfigError(`No unfinished run in ${config.run.workDir}`);
         await runNight({ config, resumeDir: resolve(dir) }, rest);
+        return 0;
+      }
+      case "pause": {
+        const dir = positional(rest)[0] ?? latestUnfinished(loadConfig(configPath).run.workDir);
+        if (!dir || loadState(join(dir, "state.json"))?.status !== "running") throw new ConfigError("No run to pause");
+        writeFileSync(join(dir, "PAUSE"), `pause requested ${new Date().toISOString()}\n`);
+        console.log(`Pausing ${dir}. Go on later with: oracle resume`);
         return 0;
       }
       case "stop": {

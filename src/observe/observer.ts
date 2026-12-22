@@ -13,7 +13,7 @@ import type { RunState } from "../run/state.ts";
 import { clockOf, describeEvent } from "./describe.ts";
 import { computeMetrics, type RunMetrics } from "./metrics.ts";
 
-export type Phase = "starting" | "discovering" | "repairing" | "waiting" | "stopping" | "stopped" | "finished";
+export type Phase = "starting" | "discovering" | "repairing" | "waiting" | "stopping" | "paused" | "stopped" | "finished";
 
 export interface LiveStatus {
   format: "oracle-live-status/v1";
@@ -101,6 +101,8 @@ export class RunObserver {
         st.deadline = String(d.deadline ?? "");
         st.startedAt ??= entry.at;
         delete st.stopReason;
+        delete st.current;
+        delete st.waiting;
         break;
       case "step.started":
         if (d.scope === "setup") st.phase = st.phase === "stopping" ? "stopping" : "discovering";
@@ -137,6 +139,10 @@ export class RunObserver {
         break;
       case "run.stop_requested":
         st.phase = "stopping";
+        break;
+      case "run.paused":
+        st.phase = "paused";
+        st.stopReason = "`oracle resume` goes on from here";
         break;
       case "run.killed":
         st.phase = "stopped";
@@ -200,7 +206,7 @@ export function liveness(status: LiveStatus, now: Date = new Date()): { ageSecon
   } catch (error) {
     processAlive = (error as NodeJS.ErrnoException).code === "EPERM" ? true : false;
   }
-  const stalled = status.phase !== "finished" && status.phase !== "stopped" && (ageSeconds > status.heartbeatSeconds * 2 + 60 || processAlive === false);
+  const stalled = status.phase !== "finished" && status.phase !== "stopped" && status.phase !== "paused" && (ageSeconds > status.heartbeatSeconds * 2 + 60 || processAlive === false);
   return { ageSeconds, stalled, processAlive };
 }
 

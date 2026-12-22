@@ -11,8 +11,8 @@
 //   analysed, and its issues are merged into the queue (new code first).
 // - Each repair attempt is its own epoch (attempt-1, attempt-2, ...): Omega makes a failed step
 //   terminal for its epoch, so a retry is always a fresh, fully recorded attempt.
-// - A Tirion step that was interrupted mid-run is never re-driven blindly (it may already have
-//   spent model quota); the attempt is marked interrupted and a new one starts.
+// - A Tirion step that was interrupted mid-run (a pause or a crash) continues in the same Tirion
+//   session and the same worktree: what it had read and changed is kept, nothing is paid for twice.
 // - Verification never needs branch data: the repaired code and the baseline are analysed as the
 //   main branch of the same public verification project and compared (see verify/sonar-diff.ts).
 //   Only a repair that passes everything is committed, pushed and opened as a pull request.
@@ -30,6 +30,7 @@ import {
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import { prRepoOf } from "../config.ts";
 import type { Ledger } from "../evidence/ledger.ts";
+import { agentProgress, type ActiveStep } from "./progress.ts";
 import { blockedBefore, decide, type Decision, type RepairEvidence, type SonarEvidence, type TestEvidence } from "../pipeline/decide.ts";
 import { planRepair, renderRepairPrompt, REPAIR_OUTPUT_SCHEMA, type PreviousAttempt, type RepairTask } from "../pipeline/plan.ts";
 import { prioritise, type FileCoverage } from "../pipeline/prioritise.ts";
@@ -59,7 +60,14 @@ export interface RunContext {
   token: string;
   stop: { requested: boolean; reason?: string };
   print: (message: string) => void;
+  /** The step (or wait) going on right now, so a pause can say what it interrupted. */
+  active?: ActiveStep;
+  /** Set when a pause has to wait for a step that must not be cut (a commit, a push). */
+  pause?: { requested: boolean; now: () => never };
 }
+
+/** Steps that can be cut anywhere and continued or started again. The others take seconds. */
+export const CAN_PAUSE_DURING = new Set(["baseline-tests", "baseline-scan", "verify-baseline", "repair", "tests", "verify", "wait"]);
 
 type Prior = Readonly<Record<string, JsonValue>>;
 const prior = <T>(ctx: OmegaDurableTaskStepHandlerContext | { priorResults: Prior }, id: string): T | undefined => ctx.priorResults[id] as T | undefined;
@@ -81,7 +89,10 @@ function instrument(run: RunContext, scope: string, labels: Record<string, JsonV
     return {
       ...step,
       handler: async (ctx: OmegaDurableTaskStepHandlerContext) => {
+        // Every step before this one is in the journal now: the safest moment to pause.
+        if (run.pause?.requested) run.pause.now();
         const started = run.ports.now().getTime();
+        run.active = { scope, step: step.stepId, since: new Date(started).toISOString(), ...(labels as { epoch?: string; issue?: string; attempt?: number }) };
         run.ledger.append("step.started", { scope, step: step.stepId, ...labels });
         try {
           const out = await handler(ctx);
@@ -91,6 +102,8 @@ function instrument(run: RunContext, scope: string, labels: Record<string, JsonV
         } catch (error) {
           run.ledger.append("step.finished", { scope, step: step.stepId, ok: false, durationMs: run.ports.now().getTime() - started, error: (error as Error).message.slice(0, 500), ...labels });
           throw error;
+        } finally {
+          delete run.active;
         }
       }
     };
@@ -116,12 +129,14 @@ async function waitUntil(run: RunContext, until: Date, reason: string): Promise<
   const deadline = new Date(run.state.deadline);
   const target = until < deadline ? until : deadline;
   run.ledger.append("wait.started", { until: target.toISOString(), reason });
+  run.active = { scope: "wait", step: "wait", since: run.ports.now().toISOString() };
   while (!run.stop.requested) {
     const left = target.getTime() - run.ports.now().getTime();
     if (left <= 0) break;
     await run.ports.sleep(Math.min(left, run.config.run.heartbeatSeconds * 1000));
     if (run.ports.now() < target) run.ledger.append("heartbeat", { activity: "waiting", reason, until: target.toISOString() });
   }
+  delete run.active;
   run.ledger.append("wait.ended", { reason });
 }
 
@@ -171,6 +186,17 @@ interface RankedSummary {
 export async function nextBaselineEpoch(journal: FileOmegaDurableTaskJournalStore): Promise<string> {
   const epochs = new Set((await journal.list({ taskId: "setup" })).map((r) => r.epochId));
   return `baseline-${epochs.size + 1}`;
+}
+
+const roundFile = (evidenceDir: string, n: number) => join(evidenceDir, `round-${n}.json`);
+
+function keptRound(evidenceDir: string, n: number): TestRun | undefined {
+  try {
+    const { coverage, ...rest } = JSON.parse(readFileSync(roundFile(evidenceDir, n), "utf8")) as Omit<TestRun, "coverage"> & { coverage?: [string, FileCoverage][] };
+    return { ...rest, ...(coverage ? { coverage: new Map(coverage) } : {}) };
+  } catch {
+    return undefined; // not finished, or cut off while it was written
+  }
 }
 
 /** Omega's journal, flushed to disk after every record so a power cut cannot take back a finished step. */
@@ -263,11 +289,19 @@ export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTask
         mkdirSync(evidenceDir, { recursive: true });
         const runs: TestRun[] = [];
         for (let n = 1; n <= Math.max(1, config.tests.baselineRuns); n++) {
+          // A finished round survives a pause: only the round that was cut starts again.
+          const kept = takeOver.includes("baseline-tests") ? keptRound(evidenceDir, n) : undefined;
+          if (kept) {
+            run.ledger.append("tests.round_kept", { epoch, round: n, total: kept.total, failing: kept.failing.length });
+            runs.push(kept);
+            continue;
+          }
           const result = await withHeartbeat(run, `baseline tests (run ${n} of ${config.tests.baselineRuns})`, () =>
             ports.tests({ command: config.tests.command, cwd: dir, evidenceDir, label: n === 1 ? "baseline" : `baseline-${n}`, timeoutSec: config.tests.timeoutSec })
           );
           runs.push(result);
           if (!result.configured || !result.ran) break;
+          writeFileSync(roundFile(evidenceDir, n), JSON.stringify({ ...result, coverage: result.coverage ? [...result.coverage] : undefined }), "utf8");
         }
         const first = runs[0]!;
         const ran = runs.filter((r) => r.ran);
@@ -543,6 +577,8 @@ interface AttemptContext {
   tier: ProviderTier;
   attempt: AttemptRecord;
   previous: PreviousAttempt[];
+  /** The repair step was cut off: continue its Tirion session. */
+  continueRepair?: boolean;
 }
 
 const branchFor = (runId: string, issueKey: string, n: number) => `oracle/${runId}/${issueKey.slice(-10).replace(/[^A-Za-z0-9_-]/g, "")}-a${n}`;
@@ -607,9 +643,11 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       input: { tier: a.tier.name, model: a.tier.model },
       handler: async (ctx) => {
         const { prompt } = prior<{ prompt: string }>(ctx, "plan")!;
-        run.ledger.append("tirion.started", { issue: a.item.issueKey, attempt: a.attempt.n, tier: a.tier.name, provider: a.tier.providerProfile, model: a.tier.model, sessionAlias: `oracle-${run.state.runId}-${a.item.issueKey}-a${a.attempt.n}` });
+        const before = a.continueRepair ? agentProgress(join(dir, "tirion-events.jsonl")) : undefined;
+        run.ledger.append(before ? "tirion.resumed" : "tirion.started", {
+          ...(before ? { before: toJson(before) } : {}), issue: a.item.issueKey, attempt: a.attempt.n, tier: a.tier.name, provider: a.tier.providerProfile, model: a.tier.model, sessionAlias: `oracle-${run.state.runId}-${a.item.issueKey}-a${a.attempt.n}` });
         const summary = await withHeartbeat(run, `Tirion repair of ${a.item.issueKey} (attempt ${a.attempt.n})`, () =>
-          ports.tirion({ worktree, attemptDir: dir, prompt, outputSchema: REPAIR_OUTPUT_SCHEMA, sessionId: `oracle-${run.state.runId}-${a.item.issueKey}-a${a.attempt.n}`.slice(0, 128), tier: a.tier })
+          ports.tirion({ worktree, attemptDir: dir, prompt, outputSchema: REPAIR_OUTPUT_SCHEMA, sessionId: `oracle-${run.state.runId}-${a.item.issueKey}-a${a.attempt.n}`.slice(0, 128), tier: a.tier, ...(a.continueRepair ? { resume: true } : {}) })
         );
         return ok(summary);
       }
@@ -765,6 +803,7 @@ function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochRec
   const t = result<TirionRunSummary>("repair");
   if (t) {
     attempt.tirion = {
+      ...(t.continued ? { continued: t.continued } : {}),
       outcome: t.outcome,
       exitCode: t.exitCode,
       durationMs: t.durationMs,
@@ -833,7 +872,7 @@ function summariseStep(stepId: string, r: Record<string, unknown> | undefined): 
   if (r.skipped) return { skipped: String(r.reason ?? "") };
   switch (stepId) {
     case "repair":
-      return toJson({ outcome: r.outcome, exitCode: r.exitCode, sessionId: r.sessionId, model: r.model, provider: r.provider, modelSteps: r.modelSteps, providerRequests: r.providerRequests, tokens: r.tokens, durationMs: r.durationMs, claimFixed: (r.claim as { fixed?: boolean } | undefined)?.fixed, detail: r.detail });
+      return toJson({ outcome: r.outcome, exitCode: r.exitCode, sessionId: r.sessionId, model: r.model, provider: r.provider, modelSteps: r.modelSteps, providerRequests: r.providerRequests, tokens: r.tokens, durationMs: r.durationMs, continued: r.continued, claimFixed: (r.claim as { fixed?: boolean } | undefined)?.fixed, detail: r.detail });
     case "scope":
       return toJson({ files: r.files, added: r.added, removed: r.removed, violations: r.violations });
     case "tests":
@@ -910,6 +949,7 @@ export async function repairLoop(run: RunContext, journal: FileOmegaDurableTaskJ
   });
 
   for (;;) {
+    if (run.pause?.requested) run.pause.now();
     if (run.stop.requested) return;
     if (ports.now() >= new Date(state.deadline)) {
       run.stop.requested = true;
@@ -972,12 +1012,10 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     tier = config.tirion.providers.find((t) => t.name === open.tier) ?? config.tirion.providers[0]!;
     const plan = await planOmegaDurableTaskRecovery({ taskId: `repair:${key}`, epochId: open.epochId, journal, staleAfterMs: 0 });
     const unsafe = [...(plan.unsafeStartedStepIds ?? [])];
-    if (unsafe.includes("repair") || open.baselineSha !== baseline.commit.sha) {
+    if (open.baselineSha !== baseline.commit.sha) {
       open.endedAt = ports.now().toISOString();
       open.counted = false;
-      open.interrupted = unsafe.includes("repair")
-        ? "interrupted: the run stopped while Tirion was repairing; the attempt is abandoned rather than re-run"
-        : "interrupted: the attempt's baseline is no longer current";
+      open.interrupted = "interrupted: the attempt's baseline is no longer current";
       run.ledger.append("attempt.interrupted", { issue: key, attempt: open.n, reason: open.interrupted });
       await ports.git.removeWorktree(baseline.cloneDir, join(run.runDir, "worktrees", `${key}-a${open.n}`), open.branch);
       persist(run);
@@ -1028,7 +1066,7 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     .map((x) => ({ attempt: x.n, outcome: x.decision!.verdict, reasons: x.decision!.reasons }));
   let receipt: OmegaDurableTaskEpochReceipt;
   try {
-    receipt = await runAttempt(run, journal, { baseline: attemptBaseline, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous }, takeOver);
+    receipt = await runAttempt(run, journal, { baseline: attemptBaseline, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous, continueRepair: takeOver.includes("repair") }, takeOver);
   } catch (error) {
     receipt = { status: "failed", steps: [], summary: (error as Error).message } as unknown as OmegaDurableTaskEpochReceipt;
   }

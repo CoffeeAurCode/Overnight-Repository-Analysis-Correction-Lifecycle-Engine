@@ -7,6 +7,7 @@
 
 import type { LedgerVerification } from "../evidence/ledger.ts";
 import type { RunMetrics } from "../observe/metrics.ts";
+import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
 
 export interface ReportInput {
@@ -75,7 +76,7 @@ export function renderMarkdown(input: ReportInput): string {
   const started = state.startedAt;
   const ended = state.finishedAt ?? ledger.lastAt ?? input.generatedAt;
   L.push(`# O.R.A.C.L.E morning report: \`${state.target.repo}\``, "");
-  L.push(`Run \`${state.runId}\` · ${started} → ${ended} (${duration((Date.parse(ended) - Date.parse(started)) / 1000)})${state.stopReason ? ` · stopped because ${state.stopReason}` : ""}`, "");
+  L.push(`Run \`${state.runId}\` · ${started} → ${ended} (${duration((Date.parse(ended) - Date.parse(started)) / 1000)}${state.pauses?.length ? `, of which ${duration(pausedSeconds(state.pauses))} paused` : ""})${state.stopReason ? ` · stopped because ${state.stopReason}` : ""}`, "");
   L.push("## At a glance", "");
   L.push("| | |", "|---|---|");
   L.push(`| ✅ Verified fixes (PR open, all checks passed) | **${m.verified.length}** |`);
@@ -89,6 +90,14 @@ export function renderMarkdown(input: ReportInput): string {
     if (t) L.push(`| Tests at ${b.epoch} | ${!t.configured ? "not configured" : !t.ran ? `could not run (${t.error ?? "?"})` : `${t.total} tests × ${t.runs} runs, ${t.failing} known failing${t.flaky ? ` (${t.flaky} flaky)` : ""}`} |`);
   }
   L.push(`| PRs opened in | \`${state.target.prRepo}\` |`, "");
+
+  const pauses = (state.pauses ?? []).filter((p) => p.resumedAt);
+  if (pauses.length > 0) {
+    L.push("## Pauses", "", "The run stopped and went on from the same point. This time does not count as working time.", "");
+    L.push("| Stopped | Resumed | Away for | Why | In the middle of |", "|---|---|---|---|---|");
+    for (const p of pauses) L.push(`| ${p.pausedAt} | ${p.resumedAt} | ${duration((Date.parse(p.resumedAt!) - Date.parse(p.pausedAt)) / 1000)} | ${p.kind === "pause" ? "paused by a person" : "crash or hard stop"} | ${duringText(p.during)} |`);
+    L.push("");
+  }
 
   L.push("## 1. Verified fixes", "");
   if (m.verified.length === 0) L.push("_None this run._", "");
@@ -178,7 +187,7 @@ export function evidenceLine(a: AttemptRecord): string {
         : `SonarQube analysis failed: ${e.sonar.error ?? "?"}`
     );
   }
-  if (a.tirion) parts.push(`Tirion ${a.tirion.outcome}${a.tirion.providerRequests !== undefined ? `, ${a.tirion.providerRequests} model requests` : ""}${a.tirion.sessionId ? `, session \`${a.tirion.sessionId}\`` : ""}`);
+  if (a.tirion) parts.push(`Tirion ${a.tirion.outcome}${a.tirion.providerRequests !== undefined ? `, ${a.tirion.providerRequests} model requests` : ""}${a.tirion.continued ? `, continued after ${a.tirion.continued} pause(s)` : ""}${a.tirion.sessionId ? `, session \`${a.tirion.sessionId}\`` : ""}`);
   return parts.join(" · ") || "none recorded";
 }
 

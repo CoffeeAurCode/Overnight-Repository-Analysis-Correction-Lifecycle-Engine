@@ -5,6 +5,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Decision, RepairEvidence } from "../pipeline/decide.ts";
+import type { PauseRecord } from "./progress.ts";
 import type { RankFactors } from "../pipeline/prioritise.ts";
 import type { ProviderState } from "../repair/providers.ts";
 
@@ -28,6 +29,8 @@ export interface AttemptRecord {
     outcome: string;
     exitCode: number | null;
     sessionId?: string;
+    /** How often the repair was paused and continued in the same session. */
+    continued?: number;
     modelSteps?: number;
     providerRequests?: number;
     tokens?: { input: number; output: number; cachedInput: number };
@@ -120,6 +123,8 @@ export interface RunState {
   providers: ProviderState;
   lastRepairStartAt?: string;
   resumes: string[];
+  /** Every pause and crash, with what was going on; absent in runs from before pausing existed. */
+  pauses?: PauseRecord[];
 }
 
 export function saveState(path: string, state: RunState): void {

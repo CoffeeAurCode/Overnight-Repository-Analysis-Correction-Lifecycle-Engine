@@ -77,6 +77,8 @@ export interface ViewOptions {
   now: number;
   scroll?: number;
   details?: boolean;
+  /** Only looking at a run: pausing and quitting it are not possible from here. */
+  watching?: boolean;
 }
 
 function drawLine(line: FeedLine, w: number, first: boolean, frame: number): string {
@@ -155,7 +157,7 @@ export function renderDashboard(feed: NightFeed, options: ViewOptions): string[]
     const cells = `${fg("coffee")}${"▰".repeat(v)}${fg("red")}${"▰".repeat(r)}${fg("amber")}${"▰".repeat(e)}${fg("faint")}${"▱".repeat(Math.max(0, size - v - r - e))}`;
     bottom.push(`${cells}  ${fg("cream")}${bold(String(t.verified))} to review  ${bold(String(t.rejected))} thrown away${t.escalated ? `  ${bold(String(t.escalated))} need you` : ""}  ${bold(String(t.left))} left`);
   } else bottom.push(`${fg("muted")}Nothing picked yet`);
-  bottom.push(feed.stopping && !feed.finished ? `${fg("amber")}finishing this step, then the report${fg("muted")}   ctrl+c again to quit right now` : `${fg("muted")}ctrl+c stop${w > 60 ? " after this step" : ""}   ↑↓ scroll   ctrl+o ${options.details ? "hide" : "show"} details`);
+  bottom.push(feed.stopping && !feed.finished ? `${fg("amber")}quitting: finishing this fix, then the report${fg("muted")}   ctrl+c again to quit right now` : feed.pausing ? `${fg("amber")}pausing in a moment${fg("muted")}   ctrl+p again to pause right now` : `${fg("muted")}${options.watching ? "ctrl+c close" : "ctrl+p pause   ctrl+c quit"}   ↑↓ scroll   ctrl+o ${options.details ? "hide" : "show"} details`);
 
   const room = Math.max(0, rows - L.length - bottom.length);
   const all = feedRows(feed, w, options);
@@ -184,7 +186,7 @@ export function farewell(feed: NightFeed, runDir: string, columns: number, watch
   const self = script.endsWith(".mjs") ? `node ${relative(process.cwd(), script).replaceAll("\\", "/")}` : "oracle";
   const lines = feed.finished
     ? [bold(scene.head), "", ...wrap(scene.say, 60, 3), "", `${t.verified} to review, ${t.rejected} thrown away, ${t.escalated} need you`, "", `Report  ${runDir}${runDir.includes("\\") ? "\\" : "/"}report.html`]
-    : [bold("Stopped before the end."), "", "Nothing is lost. Carry on from the same place with:", "", `${self} resume "${relative(process.cwd(), runDir) || "."}"`];
+    : [bold(feed.paused ? scene.head : "Stopped before the end."), "", ...(feed.paused ? wrap(scene.say, 60, 3) : ["Nothing is lost."]), "", "Carry on from the same place with:", "", `${self} resume "${relative(process.cwd(), runDir) || "."}"`];
   if (columns < 80) return `\n${lines.join("\n")}\n`;
   const mug = mugFrame(feed.finished ? scene.mood : "sleep", 8);
   const top = Math.max(0, Math.floor((MUG_ROWS - lines.length) / 2) + 1);
@@ -200,6 +202,7 @@ export class Dashboard {
   private readonly onInterrupt: () => void;
   private readonly clock: () => number;
   private readonly watching: boolean;
+  private readonly onPause: (() => void) | undefined;
   private timer: NodeJS.Timeout | undefined;
   private frame = 0;
   private scroll = 0;
@@ -207,12 +210,13 @@ export class Dashboard {
   private drawn: string[] = [];
   private open = false;
 
-  constructor(options: { feed: NightFeed; runDir: () => string; onInterrupt: () => void; clock?: () => number; watching?: boolean }) {
+  constructor(options: { feed: NightFeed; runDir: () => string; onInterrupt: () => void; clock?: () => number; watching?: boolean; onPause?: () => void }) {
     this.feed = options.feed;
     this.runDir = options.runDir;
     this.onInterrupt = options.onInterrupt;
     this.clock = options.clock ?? Date.now;
     this.watching = options.watching ?? false;
+    this.onPause = options.onPause;
   }
 
   start(): void {
@@ -257,6 +261,7 @@ export class Dashboard {
     const page = Math.max(5, (process.stdout.rows ?? 30) - 24);
     for (const key of data.toString("utf8").match(/\x1b\[[0-9;]*[A-Za-z~]|[\s\S]/g) ?? []) {
       if (key === "\x03") this.onInterrupt();
+      else if (key === "\x10") this.onPause?.();
       else if (key === "\x0f") this.details = !this.details;
       else if (key === "\x0c") this.drawn = [];
       else if (key === "\x1b[A") this.scroll += 1;
@@ -281,7 +286,7 @@ export class Dashboard {
     try {
       const rows = process.stdout.rows ?? 30;
       const columns = process.stdout.columns ?? 100;
-      const next = renderDashboard(this.feed, { columns, rows, frame: this.frame, now: this.clock(), scroll: this.scroll, details: this.details });
+      const next = renderDashboard(this.feed, { columns, rows, frame: this.frame, now: this.clock(), scroll: this.scroll, details: this.details, watching: this.watching });
       let out = "";
       next.forEach((line, i) => {
         if (line !== this.drawn[i]) out += `\x1b[${i + 1};1H${line}`;

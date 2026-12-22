@@ -158,3 +158,21 @@ test("only the lines that really changed are shown", () => {
   assert.deepEqual(changedLines("a\nb\nc\n", "a\nB\nc\n").map((l) => l.text), ["- b", "+ B"]);
   assert.deepEqual(changedLines("a\n", "a\n    raise\n").map((l) => l.text), ["+ raise"]);
 });
+
+test("a pause and a comeback tell where the work was, with times", () => {
+  const { feed, ev } = setup();
+  ev("run.started", { deadline: "2026-12-21T04:00:00.000Z" });
+  ev("queue.ranked", { queued: [{ key: "A" }, { key: "B" }], deferred: 0 });
+  ev("attempt.started", { issue: "A", attempt: 1 });
+  ev("step.started", { ...attempt, step: "repair" });
+  const during = { step: "repair", issue: "A", file: "app/A.py", runningForSeconds: 72, agent: { reads: 2, edits: 1, files: ["app/A.py"] } };
+  ev("run.paused", { by: "SIGINT", during });
+  assert.equal(feed.scene().mood, "sleep");
+  assert.match(text(feed), /Paused here: Tirion is writing the fix[\s\S]*● Paused at [\d:]+[\s\S]*I was here: app\/A\.py: Tirion was writing the fix \(read 2 files, made 1 edit\) {2}1m 12s into it/);
+  ev("run.resumed", { how: "pause", pausedAt: new Date(START).toISOString(), pausedForSeconds: 1500, during, deadline: "2026-12-21T04:25:00.000Z", previousDeadline: "2026-12-21T04:00:00.000Z" });
+  ev("attempt.resumed", { issue: "A", attempt: 1, alreadyDone: ["worktree", "plan"] });
+  ev("step.started", { ...attempt, step: "repair" });
+  ev("tirion.resumed", { before: during.agent });
+  assert.match(text(feed), /I’m back\. Picking up where I left off[\s\S]*25m 0s[\s\S]*Fix 1 of 2, continued: app\/A\.py:7[\s\S]*Before the break: read 2 files, made 1 edit, changed A\.py[\s\S]*Tirion is carrying on with the same fix/);
+  assert.equal(feed.scene().head, "Back to fixing A.py");
+});

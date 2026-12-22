@@ -2,6 +2,7 @@
 // Returns undefined for events that are not worth a line of their own.
 
 import type { LedgerEntry } from "../evidence/ledger.ts";
+import { duringText, type During } from "../run/progress.ts";
 
 type Data = Record<string, unknown>;
 const s = (v: unknown) => (v === undefined || v === null ? "" : String(v));
@@ -20,7 +21,17 @@ export function describeEvent(entry: Pick<LedgerEntry, "type" | "data">, options
     case "run.started":
       return `run started, works until ${s(d.deadline)}`;
     case "run.resumed":
-      return `run resumed, works until ${s(d.deadline)}`;
+      return `run resumed${d.pausedAt ? ` after ${ms(Number(d.pausedForSeconds) * 1000)} ${d.how === "pause" ? "paused" : "stopped by a crash"} (since ${s(d.pausedAt)}), was: ${duringText(d.during as During | undefined)}` : ""}; works until ${s(d.deadline)}`;
+    case "run.pause_requested":
+      return `pause requested (${s(d.by)}): ${d.finishingFirst ? `finishing "${s(d.finishingFirst)}" first` : "saving the last result first"}`;
+    case "run.paused":
+      return `PAUSED (${s(d.by)}): ${duringText(d.during as During | undefined)}${d.during ? `, ${ms((d.during as During).runningForSeconds * 1000)} into it` : ""}; \`oracle resume\` goes on from here`;
+    case "tests.round_kept":
+      return `  = test round ${s(d.round)} kept from before (${s(d.total)} tests)`;
+    case "tirion.resumed": {
+      const b = (d.before ?? {}) as { reads?: number; edits?: number; files?: string[] };
+      return `  Tirion continues its session with ${s(d.provider)}/${s(d.model)}: before the break it read ${s(b.reads)} files and made ${s(b.edits)} edits${b.files?.length ? ` (${b.files.join(", ")})` : ""}`;
+    }
     case "preflight": {
       const checks = Array.isArray(entry.data) ? (entry.data as { ok: boolean; fatal: boolean }[]) : [];
       const failed = checks.filter((c) => !c.ok && c.fatal).length;

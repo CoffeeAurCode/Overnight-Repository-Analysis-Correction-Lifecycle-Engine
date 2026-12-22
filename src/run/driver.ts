@@ -2,7 +2,7 @@
 // (Ctrl+C or a STOP file in the run folder) and resume after a crash.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OracleConfig } from "../config.ts";
 import { ConfigError, prRepoOf } from "../config.ts";
@@ -20,7 +20,8 @@ import { stableStringify, toJson } from "../util/json.ts";
 import { keepAwake } from "../util/awake.ts";
 import { endProcessTree, isLiveRun, listProcesses, orphansOf, type ProcessInfo } from "../util/orphans.ts";
 import { run as runProcess } from "../util/proc.ts";
-import { closeOut, DurableJournal, logRecovery, mergeQueue, nextBaselineEpoch, openSetupEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
+import { duringText, lastActiveStep, pausedSeconds, progressOf, type During } from "./progress.ts";
+import { CAN_PAUSE_DURING, closeOut, DurableJournal, logRecovery, mergeQueue, nextBaselineEpoch, openSetupEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
 import { realPorts, type Ports } from "./ports.ts";
 import { loadState, newRunId, saveState, type IssueRecord, type RunState } from "./state.ts";
 
@@ -114,7 +115,7 @@ export interface StartOptions {
     console?: ((line: string) => void) | null;
     verbose?: boolean;
     /** Called once the run folder is known; the returned view sees every event and preflight check. */
-    attach?: (run: { runDir: string; issue: (key: string) => IssueRecord | undefined }) => RunView;
+    attach?: (run: { runDir: string; issue: (key: string) => IssueRecord | undefined; pause: (by: string) => void }) => RunView;
   };
 }
 
@@ -134,14 +135,16 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   let runDir: string;
   let state: RunState;
   let orphans: ProcessInfo[] = [];
+  let back: { how: "pause" | "crash"; pausedAt: string; pausedForSeconds: number; during?: During; previousDeadline: string } | undefined;
+  let needsPreflight = !options.resumeDir;
   if (options.resumeDir) {
     runDir = options.resumeDir;
     const loaded = loadState(join(runDir, "state.json"));
     if (!loaded) throw new Error(`No run state in ${runDir}`);
     if (loaded.status === "finished") throw new Error(`Run ${loaded.runId} already finished; its report is in ${runDir}`);
+    const events = existsSync(join(runDir, "events.jsonl")) ? readEvents(join(runDir, "events.jsonl")) : [];
     if (!options.ports) {
       const processes = listProcesses();
-      const events = existsSync(join(runDir, "events.jsonl")) ? readEvents(join(runDir, "events.jsonl")) : [];
       const writer = events.at(-1)?.pid;
       if (writer && isLiveRun(writer, processes)) throw new ConfigError(`Run ${loaded.runId} is still going (process ${writer}). Stop it first, or follow it with: oracle watch`);
       orphans = orphansOf(loaded.runId, processes);
@@ -150,6 +153,24 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     state = loaded;
     state.baselines ??= [];
     state.resumes.push(now().toISOString());
+    // Being paused (or dead) is not working time: the deadline moves by as much.
+    const last = events.at(-1);
+    needsPreflight = !options.ports && !events.some((e) => e.type === "preflight");
+    if (last) {
+      const pausedAt = last.at;
+      const gap = Math.max(0, now().getTime() - Date.parse(pausedAt));
+      const open = (state.pauses ??= []).at(-1);
+      const how = last.type === "run.paused" ? "pause" : "crash";
+      if (how === "pause" && open && !open.resumedAt) open.resumedAt = now().toISOString();
+      else {
+        const active = lastActiveStep(events);
+        state.pauses.push({ kind: "crash", pausedAt, resumedAt: now().toISOString(), ...(active ? { during: progressOf(runDir, active, new Date(pausedAt), (k) => state.issues[k]?.file) } : {}) });
+      }
+      const during = state.pauses.at(-1)?.during;
+      back = { how, pausedAt, pausedForSeconds: Math.round(gap / 1000), ...(during ? { during } : {}), previousDeadline: state.deadline };
+      state.deadline = new Date(Date.parse(state.deadline) + gap).toISOString();
+    }
+    for (const name of ["STOP", "PAUSE"]) rmSync(join(runDir, name), { force: true });
     state.providers = reconcileProviderState(state.providers, config.tirion.providers);
   } else {
     const runId = newRunId(now());
@@ -183,7 +204,8 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     ...(options.observe?.console !== undefined ? { console: options.observe.console } : {}),
     ...(options.observe?.verbose ? { verboseConsole: true } : {})
   });
-  const view = options.observe?.attach?.({ runDir, issue: (key) => state.issues[key] });
+  let requestPause: (by: string) => void = () => undefined; // set once there is something to pause
+  const view = options.observe?.attach?.({ runDir, issue: (key) => state.issues[key], pause: (by) => requestPause(by) });
   const safely = (fn: () => void) => {
     try {
       fn();
@@ -220,6 +242,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   saveState(statePath, state);
   ledger.append(resuming ? "run.resumed" : "run.started", {
     runId: state.runId,
+    ...(back ? (toJson(back) as Record<string, never>) : {}),
     deadline: state.deadline,
     target: toJson(state.target),
     environment: toJson(environment),
@@ -229,7 +252,56 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   if (orphans.length > 0) ledger.append("run.orphans_ended", { count: orphans.length, pids: orphans.map((p) => p.pid) });
   print(`${resuming ? "resuming" : "starting"} run ${state.runId} in ${runDir} (until ${state.deadline})`);
 
-  if (!options.skipPreflight && !resuming) {
+  // Ctrl+P (or `oracle pause`) pauses: the work is cut where it is (or right after a step that must not be cut), the
+  // journal and the state are already on disk, and `oracle resume` goes on from there.
+  let ctx: RunContext | undefined;
+  const pauseNow = (by: string): never => {
+    const at = now();
+    const during = ctx?.active ? progressOf(runDir, ctx.active, at, (k) => state.issues[k]?.file) : undefined;
+    (state.pauses ??= []).push({ kind: "pause", pausedAt: at.toISOString(), ...(during ? { during } : {}) });
+    saveState(statePath, state);
+    const counts = Object.values(state.issues).reduce<Record<string, number>>((acc, i) => ((acc[i.status] = (acc[i.status] ?? 0) + 1), acc), {});
+    ledger.append("run.paused", { by, ...(during ? { during: toJson(during) } : {}), counts, workedForSeconds: Math.round((at.getTime() - Date.parse(state.startedAt)) / 1000 - pausedSeconds(state.pauses)) });
+    print(`paused: ${duringText(during)}`);
+    process.exit(0); // ends the programs this run started, too
+  };
+  requestPause = (by) => {
+    // Some steps must not be cut (a commit, a push), and no step under way means a result is being
+    // saved. Then the pause comes a moment later, before the next step. Asking twice does not wait.
+    if (ctx && !ctx.pause?.requested && !CAN_PAUSE_DURING.has(ctx.active?.step ?? "")) {
+      ctx.pause = { requested: true, now: () => pauseNow(by) };
+      ledger.append("run.pause_requested", { by, finishingFirst: ctx.active?.step ?? null });
+      return;
+    }
+    pauseNow(by);
+  };
+  // Ctrl+C quits: the current fix is finished, the report is written and the run is over.
+  let interrupts = 0;
+  const onSignal = (signal: string) => {
+    interrupts += 1;
+    if (!ctx || interrupts > 1) {
+      ledger.append("run.killed", { signal, note: "quit at once; `oracle resume` can still continue from the journal" });
+      process.exit(130);
+    }
+    ctx.stop.requested = true;
+    ctx.stop.reason = `it was interrupted (${signal})`;
+    ledger.append("run.stop_requested", { by: signal, note: "finishing the current fix, then writing the report; interrupt again to quit at once" });
+    print("quitting after the current fix (interrupt again to quit at once)");
+  };
+  // Closing the terminal window leaves no time to finish anything.
+  const onHangup = () => pauseNow("the terminal was closed");
+  if (options.handleSignals !== false) {
+    process.on("SIGHUP", onHangup);
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  }
+  const releaseSignals = () => {
+    process.off("SIGHUP", onHangup);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+
+  if (!options.skipPreflight && needsPreflight) {
     const checks = await preflight(config, process.env, (check) => view && safely(() => view.check(check, now().toISOString())));
     ledger.append("preflight", toJson(checks));
     for (const c of checks) print(`${c.ok ? "ok  " : c.fatal ? "FAIL" : "warn"} ${c.name}: ${c.detail}`);
@@ -241,6 +313,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
       saveState(statePath, state);
       ledger.append("run.finished", { stopReason: state.stopReason });
       ledger.close();
+      releaseSignals();
       awake.release();
       const reportPath = writeReport(config, runDir, state);
       return { runDir, state, reportPath };
@@ -248,40 +321,23 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   }
 
   const ports = options.ports ?? realPorts(config, new SonarClient({ hostUrl: config.sonar.hostUrl, organization: config.sonar.organization, token }), token);
-  const ctx: RunContext = { config, runDir, ledger, state, statePath, ports, token, stop: { requested: false }, print };
+  const work: RunContext = { config, runDir, ledger, state, statePath, ports, token, stop: { requested: false }, print };
+  ctx = work;
 
   const stopFile = join(runDir, "STOP");
+  const pauseFile = join(runDir, "PAUSE");
   const stopWatch = setInterval(() => {
-    if (!ctx.stop.requested && existsSync(stopFile)) {
-      ctx.stop.requested = true;
-      ctx.stop.reason = "a STOP file was created";
+    if (existsSync(pauseFile)) {
+      rmSync(pauseFile, { force: true });
+      requestPause("oracle pause");
+    }
+    if (!work.stop.requested && existsSync(stopFile)) {
+      work.stop.requested = true;
+      work.stop.reason = "a STOP file was created";
       ledger.append("run.stop_requested", { by: "STOP file" });
     }
-  }, 5000);
+  }, 1000);
   stopWatch.unref?.();
-  let interrupts = 0;
-  const onSignal = (signal: string) => {
-    interrupts += 1;
-    if (interrupts > 1) {
-      ledger.append("run.killed", { signal, note: "second interrupt: exiting now; `oracle resume` continues from the journal" });
-      process.exit(130);
-    }
-    ctx.stop.requested = true;
-    ctx.stop.reason = `it was interrupted (${signal})`;
-    ledger.append("run.stop_requested", { by: signal, note: "finishing the current step, then writing the report; interrupt again to exit at once" });
-    print("stopping after the current step (interrupt again to exit immediately)");
-  };
-  // The terminal window was closed: there is no time to finish a step, so leave a clean record.
-  const onHangup = () => {
-    ledger.append("run.killed", { signal: "SIGHUP", note: "the terminal was closed; `oracle resume` continues from the journal" });
-    process.exit(129);
-  };
-  if (options.handleSignals !== false) {
-    process.on("SIGHUP", onHangup);
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
-  }
-
   const journal = new DurableJournal(join(runDir, "journal.jsonl"));
   try {
     // A new run pins baseline-1. A resumed run replays its newest pinned baseline from the journal;
@@ -290,35 +346,31 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     const open = resuming ? await openSetupEpoch(journal, state) : undefined;
     let baseline;
     if (pinned) {
-      baseline = await pinBaseline(ctx, journal, pinned);
-      if (resuming) logRecovery(ctx, { epoch: pinned, done: SETUP_DONE, interrupted: [] });
+      baseline = await pinBaseline(work, journal, pinned);
+      if (resuming) logRecovery(work, { epoch: pinned, done: SETUP_DONE, interrupted: [] });
       if (open) delete state.lastSyncAt; // the newer commit's setup continues straight away
     } else {
-      if (open) logRecovery(ctx, open);
-      baseline = await pinBaseline(ctx, journal, open?.epoch ?? (await nextBaselineEpoch(journal)), open?.interrupted);
+      if (open) logRecovery(work, open);
+      baseline = await pinBaseline(work, journal, open?.epoch ?? (await nextBaselineEpoch(journal)), open?.interrupted);
     }
-    recordBaseline(ctx, baseline);
+    recordBaseline(work, baseline);
     // Runs from before queueEpoch existed have a queue whenever it was built.
-    if (state.queueEpoch ? state.queueEpoch !== baseline.epoch : state.queue.length + state.deferred.length === 0) mergeQueue(ctx, baseline);
+    if (state.queueEpoch ? state.queueEpoch !== baseline.epoch : state.queue.length + state.deferred.length === 0) mergeQueue(work, baseline);
     print(`baseline ${baseline.commit.sha.slice(0, 12)}: ${baseline.issues.length} open issues, ${state.queue.length} queued, ${state.deferred.length} deferred`);
     await ports.github.ensureLabels(prRepoOf(config), config.github.labels).catch(() => undefined);
-    await repairLoop(ctx, journal, baseline);
-    if (!ctx.stop.requested) ctx.stop.reason = "every queued issue was handled";
+    await repairLoop(work, journal, baseline);
+    if (!work.stop.requested) work.stop.reason = "every queued issue was handled";
   } catch (error) {
-    ctx.stop.reason = `of an error: ${(error as Error).message}`;
+    work.stop.reason = `of an error: ${(error as Error).message}`;
     ledger.append("run.error", { message: (error as Error).message });
     print(`error: ${(error as Error).message}`);
   } finally {
     clearInterval(stopWatch);
-    if (options.handleSignals !== false) {
-      process.off("SIGHUP", onHangup);
-      process.off("SIGINT", onSignal);
-      process.off("SIGTERM", onSignal);
-    }
+    releaseSignals();
   }
 
-  const reason = ctx.stop.reason ?? "the run ended";
-  closeOut(ctx, `not reached: the run stopped because ${reason}`);
+  const reason = work.stop.reason ?? "the run ended";
+  closeOut(work, `not reached: the run stopped because ${reason}`);
   state.status = "finished";
   state.stopReason = reason;
   state.finishedAt = now().toISOString();

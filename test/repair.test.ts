@@ -135,3 +135,32 @@ test("saved provider state survives tier changes; pacing spreads repairs over th
   assert.equal(pacingSeconds({ durationHours: 6, maxRepairs: 12, minSecondsBetweenRepairs: 0 }), 900);
   assert.equal(pacingSeconds({ durationHours: 6, maxRepairs: 12, minSecondsBetweenRepairs: 60 }), 60);
 });
+
+test("a continued repair reopens the same session, keeps the earlier part's files, and falls back to a new session", async () => {
+  const { runTirion } = await import("../src/repair/tirion.ts");
+  const fs = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = fs.mkdtempSync(join(tmpdir(), "oracle-tirion-"));
+  const config = { binary: "tirion", access: "workspace", shellSandbox: "required", maxModelRequests: 40, timeoutSec: 60, hiddenEnv: [], providers: [] } as never;
+  const request = { worktree: dir, attemptDir: dir, prompt: "FIX THE THING", outputSchema: {}, sessionId: "s1", resume: true, tier: { name: "pro", providerProfile: "claude-plan", model: "m", cooldownMinutes: 1 } } as never;
+  fs.writeFileSync(join(dir, "tirion-events.jsonl"), "old events");
+  fs.writeFileSync(join(dir, "tirion-result.json"), '{"exit_classification":"success"}');
+  const calls: string[][] = [];
+  const reply = (exitCode: number, result?: object) => async (_c: string, args: string[]) => {
+    calls.push(args);
+    if (result) fs.writeFileSync(join(dir, "tirion-result.json"), JSON.stringify(result));
+    return { command: "", args: [], exitCode, signal: null, timedOut: false, stdout: "", stderr: "", durationMs: 5 };
+  };
+  const ok = await runTirion(request, config, reply(0, { exit_classification: "success", model_steps: 3 }) as never);
+  assert.deepEqual([ok.outcome, ok.continued], ["success", 1]);
+  assert.ok(calls[0]!.includes("--resume-existing") && calls[0]![calls[0]!.indexOf("--session-id") + 1] === "s1");
+  assert.equal(fs.readFileSync(join(dir, "before-pause-1-tirion-events.jsonl"), "utf8"), "old events");
+  assert.match(fs.readFileSync(join(dir, "task.md"), "utf8"), /Carry on from exactly where you stopped[\s\S]*FIX THE THING/);
+
+  calls.length = 0;
+  let n = 0;
+  const second = await runTirion(request, config, ((c: string, args: string[]) => (n++ === 0 ? reply(2) : reply(0, { exit_classification: "success", model_steps: 1 }))(c, args)) as never);
+  assert.equal(second.outcome, "success");
+  assert.deepEqual(calls.map((a) => [a.includes("--resume-existing"), a[a.indexOf("--session-id") + 1]]), [[true, "s1"], [false, "s1-r2"]]);
+});

@@ -9,6 +9,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { LedgerEntry } from "../evidence/ledger.ts";
+import { duringText, type AgentProgress, type During } from "../run/progress.ts";
 
 export type Mood = "scan" | "think" | "code" | "test" | "happy" | "oops" | "sleep";
 export type Tone = "ok" | "bad" | "warn" | "text" | "dim" | "add" | "del" | "run";
@@ -87,6 +88,7 @@ export function took(ms: number): string {
 }
 
 const clock = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+const exact = (iso: string) => new Date(iso).toLocaleTimeString("en-GB");
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
 const base = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
@@ -145,6 +147,9 @@ export class NightFeed {
   finished?: { reason: string };
   stopping = false;
   killed = false;
+  /** Set while the run is paused: when, and what it was in the middle of. */
+  paused?: { at: string; during: During | undefined };
+  pausing = false;
 
   private readonly runDir: string;
   private readonly issue: (key: string) => IssueInfo | undefined;
@@ -186,13 +191,13 @@ export class NightFeed {
   }
 
   /** Marks what was running when the run died, so an old line does not keep spinning. */
-  private cutOff(): void {
+  private cutOff(paused = false): void {
     for (const item of this.items) {
       if (item.state === "run") item.state = "warn";
       for (const line of item.lines) {
         if (line.tone !== "run") continue;
         delete line.progress;
-        Object.assign(line, { tone: "warn", text: `Cut off: ${line.text}`, note: "" });
+        Object.assign(line, { tone: "warn", text: `${paused ? "Paused" : "Cut off"} here: ${line.text}`, note: "" });
       }
     }
   }
@@ -217,15 +222,47 @@ export class NightFeed {
       case "run.resumed": {
         this.startedAt ??= at;
         this.deadline = str(d.deadline);
-        this.stopping = this.killed = false;
+        this.stopping = this.killed = this.pausing = false;
+        const wasPaused = this.paused;
+        this.paused = undefined;
         this.active = this.waiting = undefined;
         this.repo = clean(str((d.target as Data | undefined)?.repo).split("/").pop() || this.repo);
         this.baselineRuns = num(((d.config as Data | undefined)?.tests as Data | undefined)?.baselineRuns) || 1;
         if (entry.type === "run.resumed") {
-          this.cutOff();
+          this.cutOff(Boolean(wasPaused));
           this.current = this.attempt = this.flash = undefined;
-          this.open(`resumed-${at}`, at, "I’m back. Picking up where I left off", "info");
+          const item = this.open(`resumed-${at}`, at, d.how === "crash" ? "I’m back after being cut off. Picking up where I left off" : "I’m back. Picking up where I left off", "info");
+          if (d.pausedAt) {
+            item.lines.push({ tone: "dim", text: `${d.how === "crash" ? "Gone" : "Paused"} from ${exact(str(d.pausedAt))} to ${exact(at)}`, note: took(num(d.pausedForSeconds) * 1000) });
+            item.lines.push({ tone: "text", text: `I was here: ${clean(duringText(d.during as During | undefined))}` });
+            if (d.previousDeadline && clock(this.deadline) !== clock(str(d.previousDeadline))) item.lines.push({ tone: "dim", text: `That time doesn’t count, so I now work until ${clock(this.deadline)}`, note: `was ${clock(str(d.previousDeadline))}` });
+          }
         }
+        break;
+      }
+      case "run.pause_requested":
+        this.pausing = true;
+        this.open(`pausing-${at}`, at, "Pausing in a moment", "warn").lines.push({ tone: "dim", text: "Finishing one small step that shouldn’t be cut in half" });
+        break;
+      case "run.paused": {
+        const during = d.during as During | undefined;
+        this.paused = { at, during };
+        this.cutOff(true);
+        const item = this.open(`paused-${at}`, at, `Paused at ${exact(at)}`, "wait");
+        item.lines.push({ tone: "text", text: `I was here: ${clean(duringText(during))}`, ...(during ? { note: `${took(during.runningForSeconds * 1000)} into it` } : {}) });
+        this.active = this.waiting = this.flash = undefined;
+        break;
+      }
+      case "tests.round_kept":
+        if (this.current) this.current.lines.push({ tone: "ok", text: `Test round ${num(d.round)}: ${plural(num(d.total), "test")}`, note: KEPT });
+        break;
+      case "tirion.resumed": {
+        const line = this.current && TAGGED(this.current, "repair");
+        const b = (d.before ?? {}) as Partial<AgentProgress>;
+        if (!line || !this.current) break;
+        line.text = "Tirion is carrying on with the same fix";
+        const files = b.files?.length ? `, changed ${b.files.map((f) => clean(base(f))).join(", ")}` : "";
+        this.current.lines.splice(this.current.lines.indexOf(line), 0, { tone: "ok", text: `Before the break: read ${plural(b.reads ?? 0, "file")}, made ${plural(b.edits ?? 0, "edit")}${files}${b.midEdit ? ", was in the middle of another edit" : ""}`, note: "kept" });
         break;
       }
       case "run.orphans_ended":
@@ -301,7 +338,7 @@ export class NightFeed {
         const t = this.tally;
         this.attempt = { key, n, file };
         this.waiting = this.flash = undefined;
-        const item = this.open(`attempt:${key}#${n}`, at, `Fix ${Math.min(t.total, t.total - t.left + 1)} of ${t.total}: ${file}${info?.line ? `:${info.line}` : ""}${n > 1 ? ` (try ${n})` : ""}`);
+        const item = this.open(`attempt:${key}#${n}`, at, `Fix ${Math.min(t.total, t.total - t.left + 1)} of ${t.total}${entry.type === "attempt.resumed" ? ", continued" : ""}: ${file}${info?.line ? `:${info.line}` : ""}${n > 1 ? ` (try ${n})` : ""}`);
         if (info?.message) item.lines.push({ tone: "text", text: clean(info.message) });
         if (entry.type === "attempt.resumed") this.kept(item, d.alreadyDone);
         this.current = item;
@@ -336,7 +373,7 @@ export class NightFeed {
       }
       case "run.stop_requested":
         this.stopping = true;
-        this.open(`stop-${at}`, at, "Stopping: I’ll finish this step, then write the report", "warn");
+        this.open(`stop-${at}`, at, "Quitting: I’ll finish this fix, then write the report", "warn");
         break;
       case "run.killed":
         this.killed = true;
@@ -457,17 +494,19 @@ export class NightFeed {
         say: t.verified ? "They passed your tests and a fresh scan. Read them before you merge, I can still be wrong." : "Nothing passed every check, so nothing was pushed. The report says why."
       };
     }
+    if (this.paused) return { stage: 3, mood: "sleep", head: `Paused at ${clock(this.paused.at)}`, say: `I was here: ${clean(duringText(this.paused.during))}. I’ll go on from there.` };
     if (this.flash && now < this.flash.until) return { stage: 5, mood: this.flash.mood, head: this.flash.head, say: this.flash.say };
     const busy = (text: string) => (this.active ? { busy: { text, since: this.active.since } } : {});
     const step = this.active?.step ?? "";
     if (this.waiting) return { stage: 3, mood: "sleep", head: `${waitText(this.waiting.reason)[0]} until ${clock(this.waiting.until)}`, say: `${waitText(this.waiting.reason)[1]}. I’ll carry on by myself.` };
     if (this.attempt) {
       const file = base(this.attempt.file);
+      const again = this.current?.title.includes(", continued") ?? false;
       const message = clean(this.issue(this.attempt.key)?.message ?? "One small, bounded change.");
       if (["worktree", "plan"].includes(step)) return { stage: 2, mood: "think", head: `Planning a fix for ${file}`, say: "Which files, how big, and what counts as fixed. Decided before any code changes.", ...busy("Planning") };
       if (["diff", "scope", "tests", "verify"].includes(step)) return { stage: 4, mood: "test", head: `Checking the fix in ${file}`, say: "Your tests, then a fresh SonarQube scan. The agent doesn’t get to grade its own work.", ...busy(step === "verify" ? "Waiting for SonarQube" : step === "tests" ? "Running your tests" : "Reading the change") };
       if (["decision", "commit", "push", "pr"].includes(step)) return { stage: 5, mood: "test", head: `Deciding on ${file}`, say: "Fixed rules look at the evidence. No AI has a vote here.", ...busy(step === "pr" ? "Opening the pull request" : "Deciding") };
-      return { stage: 3, mood: "code", head: `Fixing ${file}`, say: message, ...busy("Tirion is writing the fix") };
+      return { stage: 3, mood: "code", head: `${again ? "Back to fixing" : "Fixing"} ${file}`, say: message, ...busy("Tirion is writing the fix") };
     }
     if (step === "prioritise") return { stage: 1, mood: "think", head: "Picking what to fix first", say: "Small, safe and testable goes first. Risky stuff waits for you.", ...busy("Ranking the problems") };
     if (step === "baseline-tests") return { stage: 0, mood: "test", head: `Running ${this.repo}’s tests`, say: this.baselineRuns > 1 ? "Before I touch anything, and more than once, so a flaky test can’t fool me later." : "Before I touch anything, so I know what was already broken.", ...busy("Running your tests") };

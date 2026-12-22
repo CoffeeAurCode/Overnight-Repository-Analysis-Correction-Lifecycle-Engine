@@ -87,7 +87,7 @@ export function worldConfig(dir: string, repo: string, over: { resyncMinutes?: n
 
 export interface World {
   ports: Ports;
-  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[] };
+  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour; resume: boolean }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[] };
   clock: { now: Date };
   /** Runs `fn` once the virtual clock passes `at`. */
   at(at: string, fn: () => void): void;
@@ -202,7 +202,7 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
       const plan = script[issue] ?? ["fix"];
       const behaviour = plan[Math.min(used[issue] ?? 0, plan.length - 1)]!;
       used[issue] = (used[issue] ?? 0) + 1;
-      calls.tirion.push({ issue, tier: request.tier.name, behaviour });
+      calls.tirion.push({ issue, tier: request.tier.name, behaviour, resume: request.resume ?? false });
       writeFileSync(join(request.attemptDir, "task.md"), request.prompt);
       if (behaviour === "hang") await new Promise(() => setInterval(() => undefined, 1000));
       tick(5 * 60_000);
@@ -221,6 +221,7 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
         outcome: "success",
         exitCode: 0,
         durationMs: 300_000,
+        ...(request.resume ? { continued: 1 } : {}),
         sessionId: `sess_${issue}_${used[issue]}`,
         provider: request.tier.providerProfile,
         model: request.tier.model,

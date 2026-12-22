@@ -92,29 +92,58 @@ test("leftover processes are matched by the run's own folders only", () => {
   assert.equal(isLiveRun(14, list), false, "a reused process number is not a running O.R.A.C.L.E");
 });
 
-test("killed mid-repair with SIGKILL, the run resumes from Omega's journal without re-running the interrupted repair", { timeout: 180_000 }, async () => {
+/** Runs the child until it pauses itself (Ctrl+P) in the middle of a step; returns the run's folder. */
+async function pauseAt(dir: string, mode: string): Promise<string> {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), dir, mode, "pause"], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  const code = await new Promise((done) => child.once("exit", done));
+  assert.equal(code, 0, stderr);
+  return join(dir, "runs", readdirSync(join(dir, "runs")).find((d) => d !== "repos")!);
+}
+
+test("killed mid-repair with SIGKILL, the same attempt goes on in the same Tirion session with its edits kept", { timeout: 180_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "oracle-crash-"));
   const runDir = await crashAt(dir, "repair", '"type":"tirion.started"');
-  const before = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
-  assert.equal(before.issues["ISSUE-A"]!.status, "in_progress");
-
-  const repo = createRepo(dir);
-  const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["fix"], "ISSUE-C": ["fix"] }, "2026-12-20T23:00:00.000Z");
-  const lines: string[] = [];
-  const { state } = await startRun({ config: worldConfig(dir, repo), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined, observe: { console: (l) => lines.push(l) } });
-  assert.ok(lines.some((l) => /run resumed/.test(l)));
-
+  const { world, state, log } = await resume(dir, runDir);
+  assert.deepEqual(world.calls.tirion.map((c) => [c.issue, c.resume]), [["ISSUE-A", true], ["ISSUE-B", false], ["ISSUE-C", false]]);
   const a = state.issues["ISSUE-A"]!;
-  assert.equal(a.attempts[0]!.counted, false);
-  assert.match(a.attempts[0]!.interrupted!, /abandoned rather than re-run/);
-  assert.equal(a.attempts[1]!.decision?.verdict, "accept");
-  assert.equal(a.status, "verified");
-  assert.deepEqual(world.calls.tirion.map((c) => c.issue), ["ISSUE-A", "ISSUE-B", "ISSUE-C"], "the interrupted repair was not re-sent");
-  assert.equal(world.calls.scans.includes(`${PROJECT}@main`), false, "the baseline analyses were replayed from the journal, not repeated");
-  assert.equal(world.testRuns.some((r) => r.label.startsWith("baseline")), false, "so were the baseline test runs");
+  assert.deepEqual([a.attempts.length, a.attempts[0]!.counted, a.attempts[0]!.tirion?.continued], [1, true, 1], "no new attempt, and nothing planned again");
+  assert.match(readFileSync(join(a.attempts[0]!.evidenceDir, "repair.patch"), "utf8"), /half of the fix/, "what was written before the crash is part of the fix");
+  assert.equal(log.filter((e) => e.type === "step.finished" && e.data.step === "plan" && e.data.issue === "ISSUE-A").length, 1);
+  assert.equal(state.pauses![0]!.kind, "crash");
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).writers.length, 2);
+});
 
-  const v = verifyLedger(join(runDir, "events.jsonl"));
-  assert.equal(v.ok, true, v.errors.join("; "));
-  assert.equal(v.writers.length, 2);
-  assert.ok(events(runDir).some((e) => e.type === "attempt.interrupted"));
+test("Ctrl+P in the middle of a fix pauses at once, and resume continues that fix; paused time is not working time", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-pause-"));
+  const runDir = await pauseAt(dir, "repair");
+  const before = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
+  assert.equal(before.status, "running", "a paused run is not a finished one");
+  assert.equal(existsSync(join(runDir, "report.md")), false);
+  const paused = events(runDir).at(-1)!;
+  assert.equal(paused.type, "run.paused");
+  const during = paused.data.during as Record<string, unknown>;
+  assert.deepEqual([during.step, during.issue, during.file, during.agent], ["repair", "ISSUE-A", "app/service.py", { reads: 1, edits: 1, files: ["app/service.py"], midEdit: true }], "an edit that had only started is not counted as made");
+
+  const { world, state, log } = await resume(dir, runDir);
+  assert.deepEqual(world.calls.tirion[0], { issue: "ISSUE-A", tier: "pro", behaviour: "fix", resume: true });
+  assert.equal(world.testRuns.some((r) => r.label.startsWith("baseline")), false);
+  const back = log.find((e) => e.type === "run.resumed")!;
+  assert.equal(back.data.how, "pause");
+  assert.deepEqual(back.data.during, during);
+  assert.equal(Date.parse(state.deadline) - Date.parse(before.deadline), Date.parse(back.at) - Date.parse(paused.at), "the deadline moves by exactly the time away");
+  assert.deepEqual(log.find((e) => e.type === "tirion.resumed")!.data.before, during.agent);
+  assert.match(readFileSync(join(runDir, "report.md"), "utf8"), /## Pauses[\s\S]*paused by a person \| app\/service.py: Tirion was writing the fix \(read 1 file, made 1 edit, was in the middle of another edit\)/);
+  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /Paused 1 time/);
+});
+
+test("paused in the second baseline test round, only that round starts again", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-pause-round-"));
+  const runDir = await pauseAt(dir, "round-2");
+  const { world, state, log } = await resume(dir, runDir);
+  assert.deepEqual(world.testRuns.filter((r) => r.label.startsWith("baseline")).map((r) => r.label), ["baseline-2"]);
+  assert.equal(state.baseline?.tests?.runs, 2, "both rounds count");
+  const during = log.find((e) => e.type === "run.paused")!.data.during as Record<string, unknown>;
+  assert.deepEqual([during.step, during.round, during.percent], ["baseline-tests", 2, 35]);
 });

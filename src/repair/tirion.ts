@@ -4,7 +4,7 @@
 // are recorded as evidence, but they are the repairer's own account: whether the repair is good is
 // decided later from the diff, the tests and SonarQube. See the tirion-expert skill for each flag.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import type { TirionOutcomeKind } from "../pipeline/decide.ts";
@@ -18,6 +18,8 @@ export interface TirionRunRequest {
   prompt: string;
   outputSchema: object;
   sessionId: string;
+  /** Continue the session a pause or crash cut short instead of starting one. */
+  resume?: boolean;
   tier: ProviderTier;
 }
 
@@ -40,6 +42,8 @@ export interface TirionRunSummary {
   /** Model requests actually sent to the provider. */
   providerRequests?: number;
   claim?: { summary?: string; filesChanged?: string[]; checksRun?: string[]; fixed?: boolean };
+  /** How often this repair was paused and continued in the same session. */
+  continued?: number;
   durationMs: number;
 }
 
@@ -63,6 +67,9 @@ export function tirionArgs(request: TirionRunRequest, config: OracleConfig["tiri
     "--no-memory-auto-save",
     "--quiet"
   ];
+  // Reopens the saved session, with everything it had read and changed. If the session was never
+  // saved, Tirion starts a new one, which is why the prompt repeats the whole task.
+  if (request.resume) args.push("--resume-existing");
   if (request.tier.reasoningEffort) args.push("--reasoning-effort", request.tier.reasoningEffort);
   // Not every provider supports a forced answer schema (Tirion refuses it for claude_code, checked
   // 2026-12-20), so it is opt-in per tier; otherwise the answer's trailing JSON block is parsed.
@@ -165,7 +172,8 @@ export type TirionRunner = (command: string, args: string[], options: Parameters
 
 export async function runTirion(request: TirionRunRequest, config: OracleConfig["tirion"], runner: TirionRunner = run): Promise<TirionRunSummary> {
   const dir = request.attemptDir;
-  writeFileSync(join(dir, "task.md"), request.prompt, "utf8");
+  const continued = request.resume ? keepEarlierPart(dir) : 0;
+  writeFileSync(join(dir, "task.md"), request.resume ? continuePrompt(request.prompt) : request.prompt, "utf8");
   writeFileSync(join(dir, "output-schema.json"), JSON.stringify(request.outputSchema, null, 2), "utf8");
   const resultFile = join(dir, "tirion-result.json");
   const args = tirionArgs(request, config);
@@ -187,14 +195,40 @@ export async function runTirion(request: TirionRunRequest, config: OracleConfig[
       result = undefined;
     }
   }
+  // The old session can be unusable (still marked as open elsewhere, say). Nothing was sent then, so
+  // the same task starts in a new session; the edits made before the pause are still in the files.
+  if (request.resume && proc.exitCode !== 0 && !result?.model_steps) {
+    return runTirion({ ...request, resume: false, prompt: continuePrompt(request.prompt), sessionId: `${request.sessionId.slice(0, 120)}-r${continued}` }, config, runner).then((r) => ({ ...r, continued }));
+  }
   const { outcome, detail } = classifyTirion(proc.exitCode, result, proc.spawnError ?? proc.stderr, proc.timedOut);
   return {
     outcome,
     ...(detail ? { detail } : {}),
     exitCode: proc.exitCode,
     durationMs: proc.durationMs,
+    ...(continued ? { continued } : {}),
     ...summariseResult(result)
   };
+}
+
+/** Sets the files of the part before a pause aside (they are evidence); returns which part this was. */
+function keepEarlierPart(dir: string): number {
+  let part = 1;
+  while (existsSync(join(dir, `before-pause-${part}-tirion-events.jsonl`))) part += 1;
+  for (const name of ["task.md", "tirion-command.json", "tirion-events.jsonl", "tirion-stderr.log", "tirion-result.json", "tirion-answer.md"]) {
+    if (existsSync(join(dir, name))) renameSync(join(dir, name), join(dir, `before-pause-${part}-${name}`));
+  }
+  return part;
+}
+
+export function continuePrompt(task: string): string {
+  return `You were paused in the middle of this task and are now resumed. Every edit you made before the pause is still in the files.
+
+Carry on from exactly where you stopped. Do not start over and do not redo finished edits. If you were in the middle of an edit, read that file again first to see what is there.
+
+The task, unchanged:
+
+${task}`;
 }
 
 /** `tirion --version`, for the run's environment record. */

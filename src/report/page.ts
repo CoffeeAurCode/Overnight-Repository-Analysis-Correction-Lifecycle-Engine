@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MUG_CSS, mugSvg } from "../brand/mug.ts";
+import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { IssueRecord } from "../run/state.ts";
 import { attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, tierUsage, type ReportInput } from "./morning.ts";
 import { kindOf, laterReason } from "./plain.ts";
@@ -112,6 +113,10 @@ export function renderHtml(input: ReportInput): string {
     .map(([title, g]) => `<details><summary><b>${g.items.length}</b><span><strong>${esc(title.split("\n")[0])}</strong>${esc(g.about)}</span></summary><ul>${g.items.map((x) => `<li>${link(x.issueUrl, place(x))} <span>${esc(x.rule)}</span></li>`).join("")}</ul></details>`)
     .join("");
 
+  const pauses = (state.pauses ?? []).filter((p) => p.resumedAt);
+  const paused = pauses.length
+    ? `<h2>Paused ${count(pauses.length, "time")}</h2><p class="lead gap">I stopped and went on from the same point. ${pauses.length === 1 ? "The break" : "The breaks"} took ${esc(duration(pausedSeconds(pauses)))}, which didn’t count as working time.</p>${table(["Stopped", "Back", "Away for", "Why", "In the middle of"], pauses.map((p) => [when(p.pausedAt), when(p.resumedAt!), esc(duration((Date.parse(p.resumedAt!) - Date.parse(p.pausedAt)) / 1000)), p.kind === "pause" ? "Paused by you" : "Crash or hard stop", esc(duringText(p.during))]))}`
+    : "";
   const known = state.baseline?.tests?.failing ?? 0;
   const technical = [
     `<p>Run <code>${esc(state.runId)}</code>, ${when(state.startedAt)} to ${when(ended)}. ${state.stopReason ? `Stopped because ${esc(state.stopReason)}.` : ""} Pull requests went to <code>${esc(state.target.prRepo)}</code>.</p>`,
@@ -135,6 +140,7 @@ ${n ? `<h2 id="fixes">${count(n, "fix", "fixes")}, waiting for you</h2><p class=
 ${notStarted ? "" : `<h2>Thrown away</h2>${m.failed.length ? `<p class="lead">I tried these and they didn’t pass. Nothing was pushed.</p>${stories(m.failed)}` : `<p class="lead">Nothing${n ? ". Every fix I finished passed its checks, which is good but not a guarantee" : ""}.</p>`}
 <h2>Needs you</h2>${m.escalated.length ? `<p class="lead">I couldn’t prove these right or wrong, so they’re yours to judge.</p>${stories(m.escalated)}` : `<p class="lead">Nothing got stuck.${n ? " Your only job is reading the pull requests." : ""}</p>`}
 <h2>${leftCount ? `${leftCount} left for later` : "Left for later"}</h2><p class="lead gap">${leftCount ? "I didn’t fix these. Here’s why." : "Nothing."}</p>${left}`}
+${paused}
 <h2>Can you trust this report?</h2><p class="lead">Every step was written to a log where each line locks the one before it, so edits show up. ${ledger.ok ? "This one is intact." : `<strong class="broken">This one is broken: ${esc(ledger.errors.slice(0, 3).join("; "))}</strong>`}</p>
 <div class="log"><p><b>${esc(duration(ledger.spanSeconds))}</b>from first to last event</p><p><b>${ledger.entries.toLocaleString("en")}</b>events logged</p>${ledger.longestGap ? `<p><b>${esc(duration(ledger.longestGap.seconds))}</b>longest quiet stretch</p>` : ""}</div>
 <p class="lead">Check it yourself with <code>oracle verify-log</code>. Pull request times come from GitHub and scan dates from SonarQube, not from me.${known ? ` ${count(known, "test")} already failed before I started, so ${known === 1 ? "it was" : "they were"} not counted against any fix.` : ""}</p>
