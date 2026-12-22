@@ -1,0 +1,15 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..cb392362 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -318,6 +318,10 @@ class OPENAISynthesizer(BaseSynthesizer):
+                 await asyncio.wait({reading})
+             except asyncio.CancelledError:
+                 cancelled = True
++                if reading.done():
++                    if not reading.cancelled():
++                        reading.exception()
++                    raise
+         if cancelled:
+             if not reading.cancelled():
+                 reading.exception()

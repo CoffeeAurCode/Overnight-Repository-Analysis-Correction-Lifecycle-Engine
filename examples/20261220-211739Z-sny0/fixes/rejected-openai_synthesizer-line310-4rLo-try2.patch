@@ -1,0 +1,47 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..7bd7df3b 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -304,12 +304,23 @@ class OPENAISynthesizer(BaseSynthesizer):
+ 
+         reading = asyncio.ensure_future(read())
+         self._wake = asyncio.get_running_loop().create_future()
+-        cancelled = False
+         try:
+             await asyncio.wait({reading, self._wake}, return_when=asyncio.FIRST_COMPLETED)
+         except asyncio.CancelledError:
+-            cancelled = True
++            self._wake = None
++            await self._stop_read(reading)
++            raise
+         self._wake = None
++        if await self._stop_read(reading):
++            raise asyncio.CancelledError
++        if reading.cancelled():
++            return _WOKEN
++        return reading.result()
++
++    @staticmethod
++    async def _stop_read(reading):
++        """Stop the read task; True if this task was cancelled again while waiting for it."""
++        cancelled = False
+         if not reading.done():
+             reading.cancel()
+         # The stream is closed next, so the read must have stopped running, however often this task is cancelled.
+@@ -318,13 +329,9 @@ class OPENAISynthesizer(BaseSynthesizer):
+                 await asyncio.wait({reading})
+             except asyncio.CancelledError:
+                 cancelled = True
+-        if cancelled:
+-            if not reading.cancelled():
+-                reading.exception()
+-            raise asyncio.CancelledError
+-        if reading.cancelled():
+-            return _WOKEN
+-        return reading.result()
++        if cancelled and not reading.cancelled():
++            reading.exception()
++        return cancelled
+ 
+     def _audio_packet(self, chunk, meta_info, text, started):
+         """A packet of one request's audio. Only the turn's end packet closes it; the closing chunk carries the text."""

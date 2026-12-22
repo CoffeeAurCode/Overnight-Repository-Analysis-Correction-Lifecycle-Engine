@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/kalpa_synthesizer.py b/bolna/synthesizer/kalpa_synthesizer.py
+index 75f9fd46..aded57e3 100644
+--- a/bolna/synthesizer/kalpa_synthesizer.py
++++ b/bolna/synthesizer/kalpa_synthesizer.py
+@@ -694,6 +694,7 @@ class KalpaSynthesizer(StreamSynthesizer):
+ 
+         except asyncio.CancelledError:
+             logger.info("Kalpa sender task was cancelled.")
++            raise
+         except Exception as e:
+             logger.error(f"Unexpected error in Kalpa sender: {e}")
+ 

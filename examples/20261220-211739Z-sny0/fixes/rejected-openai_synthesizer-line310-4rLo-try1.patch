@@ -1,0 +1,29 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..d55d241d 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -309,6 +309,14 @@ class OPENAISynthesizer(BaseSynthesizer):
+             await asyncio.wait({reading, self._wake}, return_when=asyncio.FIRST_COMPLETED)
+         except asyncio.CancelledError:
+             cancelled = True
++            raise
++        finally:
++            await self._finish_read(reading, cancelled)
++        if reading.cancelled():
++            return _WOKEN
++        return reading.result()
++
++    async def _finish_read(self, reading, cancelled):
+         self._wake = None
+         if not reading.done():
+             reading.cancel()
+@@ -322,9 +330,6 @@ class OPENAISynthesizer(BaseSynthesizer):
+             if not reading.cancelled():
+                 reading.exception()
+             raise asyncio.CancelledError
+-        if reading.cancelled():
+-            return _WOKEN
+-        return reading.result()
+ 
+     def _audio_packet(self, chunk, meta_info, text, started):
+         """A packet of one request's audio. Only the turn's end packet closes it; the closing chunk carries the text."""

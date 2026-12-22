@@ -1,0 +1,37 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..1a22ec1e 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -291,6 +291,19 @@ class OPENAISynthesizer(BaseSynthesizer):
+         tail = trimmer.finish(tail_ms, pad=pad_tail) or bytes(trimmer.frame_bytes)
+         yield _PcmChunk(self._convert_pcm_chunk(tail), closing_pause_ms)
+ 
++    async def _wait_read_done(self, reading):
++        """Wait until the read task is done; a cancel meanwhile is re-raised once the read has stopped."""
++        if reading.done():
++            return
++        try:
++            await asyncio.wait({reading})
++        except asyncio.CancelledError:
++            await self._wait_read_done(reading)
++            if not reading.cancelled():
++                reading.exception()
++            raise
++        await self._wait_read_done(reading)
++
+     async def _next_audio(self, stream):
+         """The stream's next _PcmChunk, None at its end, or _WOKEN once handle_interruption ends the wait.
+ 
+@@ -313,11 +326,7 @@ class OPENAISynthesizer(BaseSynthesizer):
+         if not reading.done():
+             reading.cancel()
+         # The stream is closed next, so the read must have stopped running, however often this task is cancelled.
+-        while not reading.done():
+-            try:
+-                await asyncio.wait({reading})
+-            except asyncio.CancelledError:
+-                cancelled = True
++        await self._wait_read_done(reading)
+         if cancelled:
+             if not reading.cancelled():
+                 reading.exception()

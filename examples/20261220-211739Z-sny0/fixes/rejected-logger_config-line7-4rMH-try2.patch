@@ -1,0 +1,17 @@
+diff --git a/bolna/helpers/logger_config.py b/bolna/helpers/logger_config.py
+index 487a0c4b..149bcb5c 100644
+--- a/bolna/helpers/logger_config.py
++++ b/bolna/helpers/logger_config.py
+@@ -1,10 +1,11 @@
+ import logging
+ from contextvars import ContextVar
++from types import MappingProxyType
+ 
+ 
+ VALID_LOGGING_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+ 
+-log_context_data = ContextVar("log_context_data", default={})
++log_context_data = ContextVar("log_context_data", default=MappingProxyType({}))
+ 
+ original_factory = logging.getLogRecordFactory()
+ 

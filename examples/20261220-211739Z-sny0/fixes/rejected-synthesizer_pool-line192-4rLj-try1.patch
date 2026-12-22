@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/synthesizer_pool.py b/bolna/synthesizer/synthesizer_pool.py
+index d8a1b24a..376a49b4 100644
+--- a/bolna/synthesizer/synthesizer_pool.py
++++ b/bolna/synthesizer/synthesizer_pool.py
+@@ -191,6 +191,7 @@ class SynthesizerPool:
+                 await asyncio.sleep(0.01)
+         except asyncio.CancelledError:
+             logger.info(f"SynthesizerPool: _run_generate cancelled for '{label}'")
++            raise
+         except Exception as e:
+             logger.error(f"SynthesizerPool: error in _run_generate for '{label}': {e}", exc_info=True)
+             if self.synthesizers.get(label) is not synth:
