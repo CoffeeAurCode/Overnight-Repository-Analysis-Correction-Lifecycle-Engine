@@ -4,7 +4,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { DEFAULT_MODELS, type AgentRole } from "./agents/models.ts";
+import { CLAUDE_VENDOR, DEFAULT_CLAUDE_COMMAND, DEFAULT_CLAUDE_TIMEOUT_MS } from "./agents/claude-code.ts";
+import { DEFAULT_MODELS, vendorOf, type AgentRole } from "./agents/models.ts";
 import { isObject } from "./util/json.ts";
 
 export type SoftwareQuality = "SECURITY" | "RELIABILITY" | "MAINTAINABILITY";
@@ -146,10 +147,19 @@ export interface OracleConfig {
     models: Record<AgentRole, string[]>;
     /** The most one call of the team (the planning team or the verifier) may take, in milliseconds. */
     timeoutMs: number;
+    /**
+     * The limit of one request to a `claude-code:` model, in milliseconds. A call whose chains name one gets it
+     * on top of `timeoutMs`, so a Claude timeout still leaves the time for the Groq models behind it.
+     */
+    claudeTimeoutMs: number;
+    /** The claude program, for `claude-code:` models. Default "claude" from PATH. */
+    claudeBinary: string;
   };
 }
 
 const AGENT_ROLES = Object.keys(DEFAULT_MODELS) as AgentRole[];
+/** The vendors a model chain may name: Groq's API, and the locally installed, signed-in `claude` program. */
+const AGENT_VENDORS = ["groq", CLAUDE_VENDOR];
 
 const SEVERITIES: ImpactSeverity[] = ["INFO", "LOW", "MEDIUM", "HIGH", "BLOCKER"];
 export const severityRank = (severity: string): number => SEVERITIES.indexOf(severity as ImpactSeverity);
@@ -191,7 +201,7 @@ export function defaultConfig(baseDir: string): Omit<OracleConfig, "target" | "s
       hiddenEnv: ["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"]
     },
     github: { draftPrs: false, labels: ["oracle"] },
-    agents: { enabled: true, models: Object.fromEntries(AGENT_ROLES.map((role) => [role, [...DEFAULT_MODELS[role]]])) as Record<AgentRole, string[]>, timeoutMs: 60_000 }
+    agents: { enabled: true, models: Object.fromEntries(AGENT_ROLES.map((role) => [role, [...DEFAULT_MODELS[role]]])) as Record<AgentRole, string[]>, timeoutMs: 60_000, claudeTimeoutMs: DEFAULT_CLAUDE_TIMEOUT_MS, claudeBinary: DEFAULT_CLAUDE_COMMAND }
   };
 }
 
@@ -288,12 +298,17 @@ function validate(c: OracleConfig): void {
   }
   if (typeof c.agents.enabled !== "boolean") problems.push("agents.enabled must be true or false");
   if (!(typeof c.agents.timeoutMs === "number" && c.agents.timeoutMs >= 1000)) problems.push("agents.timeoutMs must be a number of at least 1000 (milliseconds)");
+  if (!(typeof c.agents.claudeTimeoutMs === "number" && c.agents.claudeTimeoutMs >= 1000)) problems.push("agents.claudeTimeoutMs must be a number of at least 1000 (milliseconds)");
+  if (typeof c.agents.claudeBinary !== "string" || c.agents.claudeBinary.trim() === "") problems.push("agents.claudeBinary must be the name or path of the claude program");
   if (!isObject(c.agents.models)) problems.push("agents.models must be an object with one list of models per role");
   else {
     for (const role of Object.keys(c.agents.models)) if (!AGENT_ROLES.includes(role as AgentRole)) problems.push(`agents.models.${role}: unknown role (use ${AGENT_ROLES.join(", ")})`);
     for (const role of AGENT_ROLES) {
       const chain: unknown = c.agents.models[role];
       if (!Array.isArray(chain) || chain.length === 0 || chain.some((m) => typeof m !== "string" || !/^[A-Za-z0-9_-]+:\S+$/.test(m))) problems.push(`agents.models.${role} must be a non-empty list of "vendor:model" strings`);
+      else {
+        for (const model of chain as string[]) if (!AGENT_VENDORS.includes(vendorOf(model))) problems.push(`agents.models.${role}: unknown vendor "${vendorOf(model)}" in "${model}" (use ${AGENT_VENDORS.join(" or ")})`);
+      }
     }
   }
   if (problems.length > 0) throw new ConfigError(`Invalid config:\n- ${problems.join("\n- ")}`);

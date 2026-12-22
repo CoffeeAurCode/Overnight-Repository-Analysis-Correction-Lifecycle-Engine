@@ -35,6 +35,8 @@ export interface ModelCallRecord {
   totalTokens: number;
   /** The handoff the model asked for on this turn, as it came back from the provider. */
   handoff?: { to: string; reason: string };
+  /** The model that really answered, as `vendor:model`, when the provider says (Claude names it; it can differ from the one asked). */
+  answeredModel?: string;
 }
 
 const MINUTE_MS = 60_000;
@@ -56,8 +58,13 @@ function statusOf(error: unknown): number | undefined {
   return undefined;
 }
 
-/** How long a failed model rests, or 0 when the failure says nothing about the model itself. */
+/**
+ * How long a failed model rests, or 0 when the failure says nothing about the model itself. A provider that
+ * knows better (the Claude provider reads a usage limit's reset time) says so in a `restMs` field.
+ */
 export function restFor(error: unknown): number {
+  const own = (error as { restMs?: unknown } | null)?.restMs;
+  if (typeof own === "number" && Number.isFinite(own) && own >= 0) return own;
   const text = error instanceof Error ? error.message : String(error);
   const status = statusOf(error);
   if (status === 429 || /\b429\b|rate.?limit|too many requests|quota/i.test(text)) return /per day|daily|\bTPD\b|\bRPD\b/i.test(text) ? 30 * MINUTE_MS : MINUTE_MS;
@@ -140,6 +147,8 @@ export interface ChainOptions {
   deadline: number;
   sleep: Sleep;
   maxRequests: number;
+  /** What this model is sent: the request as Omega built it, or a variant for this model (the verifier's wider input for Claude). */
+  requestFor?: (model: string, request: ModelRequest) => ModelRequest;
 }
 
 /** The id the agents name as their model; the runtime looks the provider up by it. */
@@ -179,9 +188,11 @@ export function chainProvider(role: AgentRole, options: ChainOptions): ModelProv
           options.calls.push(record);
           let wait: number | undefined;
           try {
-            const response = await abortable(providerOf(model).generate(request), options.signal);
+            const response = await abortable(providerOf(model).generate(options.requestFor?.(model, request) ?? request), options.signal);
             const usage = response.usage;
             record.ok = true;
+            const answered = response.metadata?.answeredModel;
+            if (typeof answered === "string" && answered !== "") record.answeredModel = answered;
             record.inputTokens = usage?.inputTokens ?? 0;
             record.outputTokens = (usage?.outputTokens ?? 0) + (usage?.reasoningTokens ?? 0);
             record.totalTokens = usage?.totalTokens ?? record.inputTokens + record.outputTokens;
@@ -229,6 +240,9 @@ export function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<
     );
   });
 }
+
+/** The vendor of a `vendor:model` string. */
+export const vendorOf = (model: string): string => model.slice(0, Math.max(0, model.indexOf(":")));
 
 /** The real provider: no Omega-side retry (it would wait on Retry-After), and a short idle limit per call. */
 export function groqProviderFactory(timeoutMs: number): ProviderFactory {

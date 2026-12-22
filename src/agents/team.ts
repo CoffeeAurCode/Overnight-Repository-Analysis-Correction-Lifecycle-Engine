@@ -7,7 +7,8 @@
 // pipeline must keep working when a free tier is down, nothing here throws: every failure comes back
 // as `unavailable` with the reason and the trace of what did run.
 
-import { agent, createOmega, type Message, type OmegaAgent, type RunOutput } from "@future-agi/omega-core";
+import { agent, createOmega, type Message, type ModelRequest, type OmegaAgent, type RunOutput } from "@future-agi/omega-core";
+import { CLAUDE_VENDOR, ClaudeError, claudeProviderFactory, DEFAULT_CLAUDE_TIMEOUT_MS, type ClaudeOptions } from "./claude-code.ts";
 import { parseReview, parseScoutDecision, parseWorkOrder, type Parsed, type Review, type WorkOrder } from "./answers.ts";
 import {
   abortable,
@@ -19,6 +20,7 @@ import {
   realSleep,
   RequestCapError,
   scrub,
+  vendorOf,
   type AgentRole,
   type Cooldowns,
   type ModelCallRecord,
@@ -31,6 +33,10 @@ export type { RepairFinding, ReviewInput } from "./prompts.ts";
 export type { WorkOrder } from "./answers.ts";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+/** When Claude is asked, this much of the call's time is kept back for the Groq models behind it. */
+const GROQ_RESERVE_MS = 20_000;
+/** A Claude request with less time than this is not started: it would only time out. */
+const MIN_CLAUDE_MS = 10_000;
 /** Scout -> planner -> engineer and verifier -> planner -> engineer are two hops each. */
 const MAX_HANDOFFS = 2;
 
@@ -39,8 +45,16 @@ export interface TeamOptions {
   models?: Partial<Record<AgentRole, string[]>>;
   /** Builds the provider for a `vendor:model` string. Tests pass a scripted one; the default reads GROQ_API_KEY from the environment. */
   providerFor?: ProviderFactory;
-  /** The most the whole call may take, retries and fallbacks included. Default 60 s. */
+  /**
+   * The most the whole call may take, retries and fallbacks included. Default 60 s. A call whose chains
+   * name a Claude model gets one Claude request's limit on top (`claude.timeoutMs`), so a Claude timeout
+   * still leaves the time for Groq.
+   */
   timeoutMs?: number;
+  /** The `claude` program for `claude-code:` models: its command, environment and per-request limit (default 180 s). Ignored with `providerFor`. */
+  claude?: Omit<ClaudeOptions, "timeoutMs" | "signal"> & { timeoutMs?: number };
+  /** False when the verifier may not hand off to the planner, because the planner or engineer could not answer. Default true. */
+  allowHandoff?: boolean;
   /** Models resting after a 429. Share one map between calls so a resting model is not asked again at once. */
   cooldowns?: Cooldowns;
   /** Clock in ms, for tests. */
@@ -113,7 +127,7 @@ function buildTrace(calls: readonly ModelCallRecord[], handoffs: HandoffTrace[],
     entry.requests += 1;
     entry.durationMs += call.durationMs;
     if (call.ok) {
-      entry.model = call.model;
+      entry.model = call.answeredModel ?? call.model;
       entry.inputTokens += call.inputTokens;
       entry.outputTokens += call.outputTokens;
       entry.totalTokens += call.totalTokens;
@@ -191,11 +205,16 @@ interface Outcome<T> {
  */
 async function converse<T>(
   options: TeamOptions,
-  conversation: { entry: AgentRole; input: string; retryLeft: boolean; roles: AgentRole[]; interpret: (final: Final) => Interpreted<T>; dropped: () => string[] }
+  conversation: { entry: AgentRole; input: string; wideInput?: string; retryLeft: boolean; roles: AgentRole[]; interpret: (final: Final) => Interpreted<T>; dropped: () => string[] }
 ): Promise<Outcome<T>> {
   const now = options.now ?? Date.now;
   const startedAt = now();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const baseMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const claudeMs = options.claude?.timeoutMs ?? DEFAULT_CLAUDE_TIMEOUT_MS;
+  const models = { ...DEFAULT_MODELS, ...options.models } as Record<AgentRole, string[]>;
+  const isClaude = (model: string) => vendorOf(model) === CLAUDE_VENDOR;
+  // A Claude request has its own, longer limit. The call's limit grows by it, so Groq still has its time after a Claude timeout.
+  const timeoutMs = baseMs + (conversation.roles.some((role) => models[role].some(isClaude)) ? claudeMs : 0);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
   const calls: ModelCallRecord[] = [];
@@ -204,17 +223,36 @@ async function converse<T>(
   let repairTried = false;
   const trace = () => buildTrace(calls, handoffs, startedAt, now(), conversation.dropped(), repairTried);
   try {
-    const models = { ...DEFAULT_MODELS, ...options.models } as Record<AgentRole, string[]>;
+    const deadline = startedAt + timeoutMs;
+    const groq = groqProviderFactory(baseMs);
+    // A Claude request may take its own limit, but never so long that the Groq models behind it have no time left.
+    const claude = claudeProviderFactory({
+      ...options.claude,
+      timeoutMs: () => {
+        const left = Math.min(claudeMs, deadline - now() - Math.min(baseMs, GROQ_RESERVE_MS));
+        if (left < MIN_CLAUDE_MS) throw new ClaudeError("there is no time left in this call to ask claude");
+        return left;
+      },
+      signal: controller.signal,
+      now
+    });
     const chainOptions = {
       models,
-      providerFor: options.providerFor ?? groqProviderFactory(timeoutMs),
+      providerFor: options.providerFor ?? ((model: string) => (isClaude(model) ? claude(model) : groq(model))),
       cooldowns: options.cooldowns ?? new Map<string, number>(),
       signal: controller.signal,
       now,
       calls,
-      deadline: startedAt + timeoutMs,
+      deadline,
       sleep: options.sleep ?? realSleep,
-      maxRequests: options.maxRequests ?? MAX_REQUESTS
+      maxRequests: options.maxRequests ?? MAX_REQUESTS,
+      // Claude reads the wider input; every other model, and Claude's fallbacks, keep the small one.
+      ...(conversation.wideInput === undefined
+        ? {}
+        : {
+            requestFor: (model: string, request: ModelRequest): ModelRequest =>
+              !isClaude(model) ? request : { ...request, messages: request.messages.map((m) => (m.role === "user" && textOf(m.content) === conversation.input ? { ...m, content: conversation.wideInput! } : m)) }
+          })
     };
     const definitions: Record<AgentRole, OmegaAgent> = {
       scout: agentDefinition("scout", "Quality Scout", ["planner"]),
@@ -316,11 +354,15 @@ type Reviewed = { kind: "confirm" | "doubt"; reasons: string[] } | { kind: "rewo
 export async function reviewRepair(input: ReviewInput, options: TeamOptions = {}): Promise<ReviewResult> {
   let dropped: string[] = [];
   try {
+    // A hand-off needs a retry left, and a planner and engineer that can answer (see `allowHandoff`).
+    const retryLeft = input.attemptsUsed < input.maxAttempts && options.allowHandoff !== false;
+    const claudeVerifies = ({ ...DEFAULT_MODELS, ...options.models } as Record<AgentRole, string[]>).verifier.some((model) => vendorOf(model) === CLAUDE_VENDOR);
     const outcome = await converse<Reviewed>(options, {
       entry: "verifier",
       roles: ["verifier", "planner", "engineer"],
-      input: renderReviewInput(input),
-      retryLeft: input.attemptsUsed < input.maxAttempts,
+      input: renderReviewInput(input, { handoff: retryLeft }),
+      ...(claudeVerifies ? { wideInput: renderReviewInput(input, { handoff: retryLeft, wide: true }) } : {}),
+      retryLeft,
       dropped: () => dropped,
       interpret: (final) => {
         if (final.surfaced) return { ok: false, error: `${final.agent} asked for a handoff that was not carried out` };

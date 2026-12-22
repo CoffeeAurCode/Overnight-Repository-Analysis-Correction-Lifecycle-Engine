@@ -33,7 +33,9 @@ import {
 } from "@future-agi/omega-core";
 import type { WorkOrder } from "../agents/answers.ts";
 import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamTrace } from "../agents/team.ts";
-import { scrub } from "../agents/models.ts";
+import { CLAUDE_VENDOR } from "../agents/claude-code.ts";
+import { scrub, vendorOf } from "../agents/models.ts";
+import { readCodeAfter } from "../agents/wide.ts";
 import { finalVerdict } from "../agents/verdict.ts";
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import { prRepoOf } from "../config.ts";
@@ -862,10 +864,14 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
           return ok(result);
         }
         const triage = prior<TriageResult>(ctx, "triage");
+        // A Claude verifier also reads the repaired code around each change. It comes from the worktree, because
+        // the change is not committed yet; the Groq models never get it (their free tier takes far less).
+        const after = config.agents.models.verifier.some((model) => vendorOf(model) === CLAUDE_VENDOR) ? readCodeAfter(worktree, diff) : [];
         const input: ReviewInput = {
           ...finding(prior<{ code?: RepairFinding["code"] }>(ctx, "plan")?.code ?? []),
           order: triage?.kind === "work_order" ? triage.order : fixedPlanOrder(a.task),
           diff,
+          ...(after.length > 0 ? { after } : {}),
           diffEvidence: evidence.diff,
           ...(evidence.tests ? { tests: evidence.tests } : {}),
           ...(evidence.sonar ? { sonar: evidence.sonar } : {}),

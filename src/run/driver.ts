@@ -13,6 +13,8 @@ import { ghStatus, repoVisibility } from "../github.ts";
 import { gitVersion } from "../git.ts";
 import { initialProviderState, reconcileProviderState } from "../repair/providers.ts";
 import { tirionVersion } from "../repair/tirion.ts";
+import { checkClaude, CLAUDE_VENDOR, vendorOf } from "../agents/index.ts";
+import type { ClaudeOptions } from "../agents/claude-code.ts";
 import { renderMarkdown } from "../report/morning.ts";
 import { renderHtml } from "../report/page.ts";
 import { SonarClient } from "../sonar/client.ts";
@@ -40,27 +42,38 @@ export interface Check {
 
 const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 
-/**
- * The agent team's one preflight check (never fatal: without the team a run works as before). It lists
- * Groq's models with the key, which costs no chat request, and gives up after 10 s. The key is sent in a
- * header and appears in no message.
- */
-export async function checkAgentTeam(config: OracleConfig, env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): Promise<Check> {
-  const check = (ok: boolean, detail: string): Check => ({ name: "agent team", ok, detail, fatal: false });
-  if (!config.agents.enabled) return check(true, "switched off (agents.enabled is false)");
+async function checkGroq(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, alsoClaude: boolean): Promise<{ ok: boolean; detail: string }> {
+  const ended = alsoClaude ? "the Groq models are skipped" : "the run goes on without the agent team";
   const key = env.GROQ_API_KEY;
-  if (!key) return check(false, "GROQ_API_KEY is not set: the run goes on without the agent team");
+  if (!key) return { ok: false, detail: `GROQ_API_KEY is not set: ${ended}` };
   try {
     const response = await fetchImpl(GROQ_MODELS_URL, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
-    if (response.status === 401 || response.status === 403) return check(false, `Groq rejected GROQ_API_KEY (HTTP ${response.status}): the run goes on without the agent team`);
-    if (!response.ok) return check(false, `Groq answered HTTP ${response.status} when listing models: the agent team may be unavailable`);
+    if (response.status === 401 || response.status === 403) return { ok: false, detail: `Groq rejected GROQ_API_KEY (HTTP ${response.status}): ${ended}` };
+    if (!response.ok) return { ok: false, detail: `Groq answered HTTP ${response.status} when listing models: the agent team may be unavailable` };
     const body = (await response.json().catch(() => undefined)) as { data?: unknown } | undefined;
     const count = Array.isArray(body?.data) ? body.data.length : undefined;
-    return check(true, `Groq accepts GROQ_API_KEY${count !== undefined ? ` (${count} models listed)` : ""}`);
+    return { ok: true, detail: `Groq accepts GROQ_API_KEY${count !== undefined ? ` (${count} models listed)` : ""}` };
   } catch (error) {
     const why = (error as { name?: string }).name === "TimeoutError" ? "no answer within 10 s" : "it could not be reached";
-    return check(false, `Groq ${why}: the run goes on without the agent team if it stays down`);
+    return { ok: false, detail: `Groq ${why}: ${alsoClaude ? "the Groq models are skipped" : "the run goes on without the agent team"} if it stays down` };
   }
+}
+
+/**
+ * The agent team's one preflight check (never fatal: without the team a run works as before). It looks only
+ * at the vendors the configured chains name. Groq: its model list with the key, which costs no chat request,
+ * within 10 s; the key is sent in a header and appears in no message. Claude: `claude --version` and
+ * `claude auth status`, which cost no model request; the account's details are not printed.
+ */
+export async function checkAgentTeam(config: OracleConfig, env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch, claude: ClaudeOptions = {}): Promise<Check> {
+  const check = (ok: boolean, detail: string): Check => ({ name: "agent team", ok, detail, fatal: false });
+  if (!config.agents.enabled) return check(true, "switched off (agents.enabled is false)");
+  const vendors = new Set(Object.values(config.agents.models).flat().map(vendorOf));
+  const parts: { ok: boolean; detail: string }[] = [];
+  if (vendors.has("groq")) parts.push(await checkGroq(env, fetchImpl, vendors.has(CLAUDE_VENDOR)));
+  if (vendors.has(CLAUDE_VENDOR)) parts.push(await checkClaude({ command: config.agents.claudeBinary, env, ...claude }));
+  if (parts.length === 0) return check(true, "no model chain names a vendor to check");
+  return check(parts.every((p) => p.ok), parts.map((p) => p.detail).join("; "));
 }
 
 /** Preflight: everything a run needs, checked before any work or model quota is spent. */

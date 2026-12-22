@@ -7,8 +7,14 @@
 import type { DiffEvidence, SonarEvidence, TestEvidence } from "../pipeline/decide.ts";
 import type { PreviousAttempt, RepairTask } from "../pipeline/plan.ts";
 import type { WorkOrder } from "./answers.ts";
+import type { FileCode } from "./wide.ts";
 
 export const MAX_INPUT_CHARS = 8000;
+/** What a verifier on Claude may read (Claude has no 8000-token-a-minute limit): the whole diff, and the repaired code around it. */
+export const WIDE_DIFF_CHARS = 20_000;
+export const WIDE_CODE_CHARS = 40_000;
+/** A last guard on the wide input: the sections below add up to less than this. */
+export const MAX_WIDE_INPUT_CHARS = 90_000;
 
 // ---------------------------------------------------------------------------------- Instructions
 
@@ -88,6 +94,11 @@ export interface ReviewInput extends RepairFinding {
   /** Attempts used so far, this one included, and the most allowed: whether a retry is left. */
   attemptsUsed: number;
   maxAttempts: number;
+  /**
+   * The code after the repair, around each changed place, read from the worktree. Only the wider input
+   * for Claude shows it; the Groq input never does, because it has to stay small.
+   */
+  after?: FileCode[];
 }
 
 interface Cut {
@@ -154,7 +165,7 @@ function findingBlock(input: RepairFinding, caps: { rule: number; code: number }
   if (task.dataPath.length > 0) out.push(`- Data path, source first: ${task.dataPath.map((s) => `${s.file}${s.line ? `:${s.line}` : ""}`).join(" -> ")}`);
   out.push("");
   if (input.ruleText) out.push("What the rule says:", data("rule-text", input.ruleText, caps.rule), "");
-  const excerpt = codeExcerpt(input.code, task.startLine, task.endLine, caps.code);
+  const excerpt = caps.code > 0 ? codeExcerpt(input.code, task.startLine, task.endLine, caps.code) : "";
   if (excerpt) out.push("Code excerpt (> marks the issue lines):", data("code", excerpt, caps.code + 200), "");
   return out;
 }
@@ -203,10 +214,42 @@ function diffBlock(input: ReviewInput, max: number): string[] {
   return out;
 }
 
+/** The numbered code after the repair, as the wide input shows it: `>` marks a changed line, `...` a gap. */
+function afterBlock(files: readonly FileCode[] | undefined): string[] {
+  if (!files || files.length === 0) return ["Code after the repair: not available (the files could not be read from the worktree), so judge from the diff."];
+  const text: string[] = [];
+  for (const { file, rows } of files) {
+    text.push(`=== ${file} (after the repair) ===`);
+    let previous = 0;
+    for (const row of rows) {
+      if (previous > 0 && row.line > previous + 1) text.push("   ...");
+      text.push(`${row.changed ? ">" : " "} ${String(row.line).padStart(5)} | ${row.text.length > 300 ? `${row.text.slice(0, 300)} …` : row.text}`);
+      previous = row.line;
+    }
+  }
+  return ["Code after the repair, about 150 lines around each changed place (> marks changed lines):", data("code-after-repair", text.join("\n"), WIDE_CODE_CHARS)];
+}
+
+export interface ReviewRenderOptions {
+  /** The input for Claude: the whole diff and the code after the repair. Default: the small input for Groq. */
+  wide?: boolean;
+  /** Whether the verifier may hand off to the planner. Default: when a retry is left. */
+  handoff?: boolean;
+}
+
 /** The verifier's input: finding, work order, diff and both kinds of test evidence. */
-export function renderReviewInput(input: ReviewInput): string {
+export function renderReviewInput(input: ReviewInput, options: ReviewRenderOptions = {}): string {
   const retryLeft = input.attemptsUsed < input.maxAttempts;
-  const lines = ["# A repair to verify", "", `Attempt ${input.attemptsUsed} of ${input.maxAttempts}. A retry is ${retryLeft ? "left: if the repair failed, hand off to the planner" : "not left: answer with the JSON verdict"}.`, ""];
+  const handoff = options.handoff ?? retryLeft;
+  const note = handoff ? "A retry is left: if the repair failed, hand off to the planner" : retryLeft ? "A retry would be left, but a handoff is not possible this time: answer with the JSON verdict" : "A retry is not left: answer with the JSON verdict";
+  const lines = ["# A repair to verify", "", `Attempt ${input.attemptsUsed} of ${input.maxAttempts}. ${note}.`, ""];
+  if (options.wide) {
+    lines.push(...findingBlock(input, { rule: 1500, code: 0 }));
+    lines.push("## Work order given to the coding agent", "", data("work-order", JSON.stringify(input.order, null, 1), 3000), "");
+    lines.push("## Evidence", "", ...diffBlock(input, WIDE_DIFF_CHARS), "", ...afterBlock(input.after), "", ...testsBlock(input.tests), "", ...sonarBlock(input.sonar), "");
+    const text = lines.join("\n");
+    return text.length <= MAX_WIDE_INPUT_CHARS ? text : `${text.slice(0, MAX_WIDE_INPUT_CHARS)}\n(cut: the input was longer than ${MAX_WIDE_INPUT_CHARS} characters; the end was left out)`;
+  }
   lines.push(...findingBlock(input, { rule: 600, code: 1100 }));
   lines.push("## Work order given to the coding agent", "", data("work-order", JSON.stringify(input.order, null, 1), 1100), "");
   lines.push("## Evidence", "", ...diffBlock(input, 2400), "", ...testsBlock(input.tests), "", ...sonarBlock(input.sonar), "");

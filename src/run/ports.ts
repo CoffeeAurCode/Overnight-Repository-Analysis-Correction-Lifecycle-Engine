@@ -2,7 +2,7 @@
 // call git, the SonarQube scanner and Web API, Tirion, the target's tests and GitHub; tests swap in
 // stand-ins so a whole run (including a crash and resume) can be checked without network or quota.
 
-import { prepareRepair, reviewRepair, teamUnavailable, type Cooldowns, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamOptions } from "../agents/index.ts";
+import { prepareRepair, reviewRepair, teamUnavailable, vendorOf, type AgentRole, type Cooldowns, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamOptions } from "../agents/index.ts";
 import type { OracleConfig } from "../config.ts";
 import * as git from "../git.ts";
 import * as github from "../github.ts";
@@ -55,11 +55,33 @@ export interface Ports {
   };
 }
 
-export function realPorts(config: OracleConfig, client: SonarClient, token: string, env: NodeJS.ProcessEnv = process.env): Ports {
+/**
+ * What the team is asked with. A missing GROQ_API_KEY rules out the Groq models only: a Claude model needs no
+ * key of ours. The chains keep the models that can answer; a role with none left cannot be asked, and the
+ * verifier may hand off to the planner only when the planner and the engineer behind it can answer.
+ */
+export function teamSetup(config: OracleConfig, env: NodeJS.ProcessEnv, cooldowns: Cooldowns, overrides: Partial<TeamOptions> = {}): { options: TeamOptions; answers: (role: AgentRole) => boolean } {
+  const usable = (model: string) => vendorOf(model) !== "groq" || Boolean(env.GROQ_API_KEY);
+  const models = Object.fromEntries(Object.entries(config.agents.models).map(([role, chain]) => [role, chain.filter(usable)])) as Record<AgentRole, string[]>;
+  const answers = (role: AgentRole) => models[role].length > 0;
+  const options: TeamOptions = {
+    models,
+    timeoutMs: config.agents.timeoutMs,
+    cooldowns,
+    claude: { command: config.agents.claudeBinary, timeoutMs: config.agents.claudeTimeoutMs, env },
+    allowHandoff: answers("planner") && answers("engineer"),
+    ...overrides
+  };
+  return { options, answers };
+}
+
+/** `teamOverrides` replaces options of the team (tests: where the claude program is). */
+export function realPorts(config: OracleConfig, client: SonarClient, token: string, env: NodeJS.ProcessEnv = process.env, teamOverrides: Partial<TeamOptions> = {}): Ports {
   // One map for the whole run, so a model that answered 429 is left alone by the calls that follow.
   const cooldowns: Cooldowns = new Map();
-  const teamOptions = (): TeamOptions => ({ models: config.agents.models, timeoutMs: config.agents.timeoutMs, cooldowns });
-  const noKey = () => (env.GROQ_API_KEY ? undefined : "GROQ_API_KEY is not set, so the agent team is not asked");
+  const setup = () => teamSetup(config, env, cooldowns, teamOverrides);
+  const noKey = (...roles: AgentRole[]) => (roles.every(setup().answers) ? undefined : "GROQ_API_KEY is not set, so the agent team is not asked");
+  const teamOptions = (): TeamOptions => setup().options;
   return {
     now: () => new Date(),
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -110,11 +132,11 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
     tirion: (request) => runTirion(request, config.tirion),
     team: {
       prepare: async (finding) => {
-        const missing = noKey();
+        const missing = noKey("scout", "planner", "engineer");
         return missing ? teamUnavailable(missing) : prepareRepair(finding, teamOptions());
       },
       review: async (input) => {
-        const missing = noKey();
+        const missing = noKey("verifier");
         return missing ? teamUnavailable(missing) : reviewRepair(input, teamOptions());
       }
     },
