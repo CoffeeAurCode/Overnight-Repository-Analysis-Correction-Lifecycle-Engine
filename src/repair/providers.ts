@@ -66,6 +66,32 @@ export function chooseTier(tiers: readonly ProviderTier[], state: ProviderState,
   return { kind: "none", reason: why.join("; ") || "no provider tiers configured" };
 }
 
+const MAX_REPORTED_RESET_MS = 8 * 24 * 3600_000;
+const UNIT_MS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 } as const;
+
+/**
+ * How long the provider says until its limit resets, read from "resets in 2h 51m" (units d, h, m, s,
+ * largest first, each at most once). The clock time Tirion prints beside it has no time zone and is
+ * ignored. Undefined when there is no such phrase, it cannot be read reliably, it is zero or it is
+ * more than 8 days away: the tier's own cooldown applies then.
+ */
+export function reportedResetMs(text: string | undefined): number | undefined {
+  const match = text?.match(/\bresets?\s+in\s+((?:\d+[dhms](?![a-z0-9])\s*)+)/i);
+  if (!match) return undefined;
+  const parts = [...match[1]!.matchAll(/(\d+)([dhms])/gi)];
+  const order = "dhms";
+  let last = -1;
+  let total = 0;
+  for (const [, amount, unit] of parts) {
+    const at = order.indexOf(unit!.toLowerCase());
+    if (at <= last) return undefined;
+    last = at;
+    total += Number(amount) * UNIT_MS[unit!.toLowerCase() as keyof typeof UNIT_MS];
+  }
+  if (!Number.isFinite(total) || total <= 0 || total > MAX_REPORTED_RESET_MS) return undefined;
+  return total;
+}
+
 /** Records the outcome of one Tirion run on a tier. Returns a short note for the evidence log. */
 export function recordTierOutcome(
   tier: ProviderTier,
@@ -78,6 +104,14 @@ export function recordTierOutcome(
   const s = state.tiers.find((x) => x.name === tier.name);
   if (!s) return `unknown tier ${tier.name}`;
   s.requestsUsed += Math.max(0, requests);
+  const reported = outcome === "quota" ? reportedResetMs(detail) : undefined;
+  if (reported !== undefined) {
+    // The provider named the time, so the tier rests exactly until then (plus a minute) and the
+    // guessed cooldown, with its strikes, is not used.
+    const resetAt = new Date(now.getTime() + reported);
+    s.restingUntil = new Date(resetAt.getTime() + 60_000).toISOString();
+    return `${tier.name} hit a usage or rate limit; resets at ${resetAt.toISOString()}, as the provider said; resting until ${s.restingUntil}`;
+  }
   if (outcome === "quota" || outcome === "provider_unavailable") {
     s.limitStrikes += 1;
     // Usage limits rest for the cooldown, doubling per strike (max 4x); outages rest a quarter as long.

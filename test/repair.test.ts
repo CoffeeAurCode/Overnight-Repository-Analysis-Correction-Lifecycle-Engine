@@ -109,6 +109,80 @@ test("cooldowns double on repeated limits, up to 4x, and reset after a success",
   assert.equal(state.tiers[0]!.requestsUsed, 20);
 });
 
+const REAL_QUOTA_STDERR = [
+  "tirion: session sess_b1969f127d73029b",
+  "error: quota exhausted; resets in 2h 51m (2026-12-23 01:40)",
+  "  next: your allowance with the provider is used up until it resets in 2h 51m: continue it in the session with ..."
+].join("\n");
+
+const restUntil = (detail: string | undefined, strikes = 0) => {
+  const state = initialProviderState(tiers);
+  state.tiers[0]!.limitStrikes = strikes;
+  const note = recordTierOutcome(tiers[0]!, state, "quota", 0, t0, detail);
+  return { until: state.tiers[0]!.restingUntil, strikes: state.tiers[0]!.limitStrikes, note, state };
+};
+
+test("the real quota text rests the tier exactly until the reset plus a minute", () => {
+  const c = classifyTirion(1, { exit_classification: "failure", outcome: { status: "failed" } }, REAL_QUOTA_STDERR, false);
+  assert.equal(c.outcome, "quota");
+  const r = restUntil(c.detail);
+  assert.equal(r.until, at(2 * 60 + 51 + 1).toISOString());
+  assert.match(r.note, /resets at 2026-12-21T00:51:00\.000Z, as the provider said/);
+  // The error line alone (as the result file's `error`) reads the same.
+  const fromError = classifyTirion(1, { exit_classification: "failure", error: "quota exhausted; resets in 2h 51m (2026-12-23 01:40)" }, "", false);
+  assert.equal(restUntil(fromError.detail).until, at(172).toISOString());
+});
+
+test("each form of the reset time is read", () => {
+  const minutes = (text: string) => (Date.parse(restUntil(text).until!) - t0.getTime()) / 60_000;
+  assert.equal(minutes("quota exhausted; resets in 45m"), 46);
+  assert.equal(minutes("quota exhausted; resets in 3h"), 181);
+  assert.equal(minutes("quota exhausted; resets in 1d 2h"), 26 * 60 + 1);
+  assert.equal(minutes("quota exhausted; resets in 30s"), 1.5);
+  assert.equal(minutes("quota exhausted; resets in 8d"), 8 * 24 * 60 + 1);
+  // The reported time does not count as a strike.
+  assert.equal(restUntil("quota exhausted; resets in 45m", 2).strikes, 2);
+});
+
+test("a reset that is too far, zero or unreadable keeps the cooldown rules and the doubling", () => {
+  for (const text of [
+    undefined,
+    "error: usage limit reached, resets at 03:00",
+    "quota exhausted; resets in 8d 1s",
+    "quota exhausted; resets in 9d",
+    "quota exhausted; resets in 0m",
+    "quota exhausted; resets in 0h 0m",
+    "quota exhausted; resets in 3 hours",
+    "quota exhausted; resets in 51m 2h",
+    "quota exhausted; resets in 2h 2h",
+    "quota exhausted; resets in 2h51m",
+    "quota exhausted; resets soon (2026-12-23 01:40)"
+  ]) {
+    assert.equal(restUntil(text).until, at(30).toISOString(), String(text));
+    assert.equal(restUntil(text, 1).until, at(60).toISOString(), String(text));
+  }
+  // Outages never use the reported time.
+  const state = initialProviderState(tiers);
+  recordTierOutcome(tiers[0]!, state, "provider_unavailable", 0, t0, "resets in 5h");
+  assert.equal(state.tiers[0]!.restingUntil, at(7.5).toISOString());
+});
+
+test("only the tier that reported the limit rests by its time; the next tier is still asked", () => {
+  const r = restUntil(REAL_QUOTA_STDERR);
+  assert.equal(r.state.tiers[1]!.restingUntil, undefined);
+  let choice = chooseTier(tiers, r.state, at(1));
+  assert.equal(choice.kind === "tier" && choice.tier.name, "cerebras");
+  // The second tier hits its own limit, with no time: it rests by its own cooldown.
+  recordTierOutcome(tiers[1]!, r.state, "quota", 0, at(1), "rate limit");
+  assert.equal(r.state.tiers[1]!.restingUntil, at(61).toISOString());
+  choice = chooseTier(tiers, r.state, at(2));
+  assert.equal(choice.kind === "wait" && choice.until.toISOString(), at(61).toISOString());
+  // The first tier is back one minute after the reported reset, and not before.
+  assert.equal(chooseTier(tiers, r.state, at(171)).kind === "tier" && (chooseTier(tiers, r.state, at(171)) as { tier: ProviderTier }).tier.name, "cerebras");
+  choice = chooseTier(tiers, r.state, at(172));
+  assert.equal(choice.kind === "tier" && choice.tier.name, "pro-sonnet");
+});
+
 test("when every tier rests, the answer is to wait until the first one is back", () => {
   const state = initialProviderState(tiers);
   recordTierOutcome(tiers[0]!, state, "quota", 0, t0);
