@@ -1,0 +1,13 @@
+diff --git a/bolna/helpers/function_calling_helpers.py b/bolna/helpers/function_calling_helpers.py
+index 6b97fc50..ef9cfe43 100644
+--- a/bolna/helpers/function_calling_helpers.py
++++ b/bolna/helpers/function_calling_helpers.py
+@@ -282,7 +282,7 @@ def check_outbound_url(url):
+         raise SSRFError(f"Blocked URL scheme {scheme!r}; only http/https are allowed")
+ 
+     if not parsed.hostname:
+-        SSRFError("Request URL has no host")
++        raise SSRFError("Request URL has no host")
+ 
+     try:
+         port = parsed.port

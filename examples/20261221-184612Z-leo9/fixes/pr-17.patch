@@ -1,0 +1,12 @@
+diff --git a/bolna/transcriber/transcriber_pool.py b/bolna/transcriber/transcriber_pool.py
+index f636e43f..c849c4fd 100644
+--- a/bolna/transcriber/transcriber_pool.py
++++ b/bolna/transcriber/transcriber_pool.py
+@@ -291,6 +291,7 @@ class TranscriberPool:
+                                 logger.warning(f"TranscriberPool: LID feed error: {e}")
+         except asyncio.CancelledError:
+             logger.info("TranscriberPool: audio router cancelled")
++            raise
+ 
+     def start_forwarder(self, label, transcriber):
+         leg_queue = getattr(transcriber, "transcriber_output_queue", None)
