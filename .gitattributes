@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.png binary
+
+# Published run records are evidence: keep them byte for byte
+examples/** -text
