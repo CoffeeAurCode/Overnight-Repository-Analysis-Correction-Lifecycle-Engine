@@ -1,0 +1,41 @@
+diff --git a/bolna/helpers/logger_config.py b/bolna/helpers/logger_config.py
+index 487a0c4b..01fbcb10 100644
+--- a/bolna/helpers/logger_config.py
++++ b/bolna/helpers/logger_config.py
+@@ -4,7 +4,7 @@ from contextvars import ContextVar
+ 
+ VALID_LOGGING_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+ 
+-log_context_data = ContextVar("log_context_data", default={})
++log_context_data = ContextVar("log_context_data")
+ 
+ original_factory = logging.getLogRecordFactory()
+ 
+@@ -12,7 +12,7 @@ original_factory = logging.getLogRecordFactory()
+ def dynamic_log_record_factory(*args, **kwargs):
+     record = original_factory(*args, **kwargs)
+     # Inject the entire context dictionary as a single attribute
+-    context = log_context_data.get()
++    context = log_context_data.get(None) or {}
+     record.context = " ".join(f"{{{key}={value}}}" for key, value in context.items()) or ""
+     return record
+ 
+@@ -38,8 +38,7 @@ def set_log_context(key: str, value: str):
+     """
+     Set a key-value pair in the context.
+     """
+-    ctx = log_context_data.get()
+-    ctx = ctx.copy()
++    ctx = (log_context_data.get(None) or {}).copy()
+     ctx[key] = value
+     log_context_data.set(ctx)
+ 
+@@ -48,7 +47,7 @@ def get_log_context(key: str) -> str:
+     """
+     Get a value by key from the context. Returns 'N/A' if key is not found.
+     """
+-    return log_context_data.get().get(key, "")
++    return (log_context_data.get(None) or {}).get(key, "")
+ 
+ 
+ def clear_log_context():

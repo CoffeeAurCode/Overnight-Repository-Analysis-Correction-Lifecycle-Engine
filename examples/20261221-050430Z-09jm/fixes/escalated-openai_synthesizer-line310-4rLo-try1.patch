@@ -1,0 +1,36 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..4f91fa9b 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -304,11 +304,11 @@ class OPENAISynthesizer(BaseSynthesizer):
+ 
+         reading = asyncio.ensure_future(read())
+         self._wake = asyncio.get_running_loop().create_future()
+-        cancelled = False
++        cancelled = None
+         try:
+             await asyncio.wait({reading, self._wake}, return_when=asyncio.FIRST_COMPLETED)
+-        except asyncio.CancelledError:
+-            cancelled = True
++        except asyncio.CancelledError as exc:
++            cancelled = exc
+         self._wake = None
+         if not reading.done():
+             reading.cancel()
+@@ -316,12 +316,12 @@ class OPENAISynthesizer(BaseSynthesizer):
+         while not reading.done():
+             try:
+                 await asyncio.wait({reading})
+-            except asyncio.CancelledError:
+-                cancelled = True
+-        if cancelled:
++            except asyncio.CancelledError as exc:
++                cancelled = exc
++        if cancelled is not None:
+             if not reading.cancelled():
+                 reading.exception()
+-            raise asyncio.CancelledError
++            raise cancelled
+         if reading.cancelled():
+             return _WOKEN
+         return reading.result()
