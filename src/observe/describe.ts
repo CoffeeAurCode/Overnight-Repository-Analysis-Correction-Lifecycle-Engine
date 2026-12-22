@@ -59,6 +59,8 @@ export function describeEvent(entry: Pick<LedgerEntry, "type" | "data">, options
       return options.heartbeats ? `  ♥ ${s(d.activity)}${d.runningForSeconds !== undefined ? ` (${s(d.runningForSeconds)} s)` : d.until ? ` until ${s(d.until)}` : ""}` : undefined;
     case "run.stop_requested":
       return `stop requested (${s(d.by)}): finishing the current step`;
+    case "run.killed":
+      return `stopped at once (${s(d.signal)}): \`oracle resume\` continues from here`;
     case "run.error":
       return `ERROR: ${s(d.message)}`;
     case "run.finished":

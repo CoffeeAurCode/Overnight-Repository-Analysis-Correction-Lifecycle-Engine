@@ -1,7 +1,7 @@
 // Runs external programs (git, gh, tirion, the scanner, the target's tests) without a shell,
 // so arguments never need quoting and behave the same on Windows, macOS and Linux.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createWriteStream, type WriteStream } from "node:fs";
 
 export interface RunOptions {
@@ -31,6 +31,22 @@ export interface RunResult {
   spawnError?: string;
 }
 
+const running = new Set<ChildProcess>();
+let guarded = false;
+
+/**
+ * Ends every program that is still running, with whatever it started. Runs when O.R.A.C.L.E exits
+ * early: an orphaned test suite would hold the worktree, and an orphaned repair would go on
+ * spending model quota.
+ */
+function endChildren(): void {
+  for (const child of running) {
+    if (process.platform === "win32" && child.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    else child.kill("SIGTERM");
+  }
+  running.clear();
+}
+
 export function run(command: string, args: readonly string[], options: RunOptions = {}): Promise<RunResult> {
   const maxCapture = options.maxCapture ?? 200_000;
   const started = Date.now();
@@ -49,10 +65,16 @@ export function run(command: string, args: readonly string[], options: RunOption
       windowsHide: true,
       shell: false
     });
+    running.add(child);
+    if (!guarded) {
+      guarded = true;
+      process.once("exit", endChildren);
+    }
 
     const finish = (result: Omit<RunResult, "command" | "args" | "stdout" | "stderr" | "durationMs" | "timedOut">) => {
       if (settled) return;
       settled = true;
+      running.delete(child);
       if (timer) clearTimeout(timer);
       const close = (stream?: WriteStream) => new Promise<void>((done) => (stream ? stream.end(done) : done()));
       void Promise.all([close(outFile), close(errFile)]).then(() =>

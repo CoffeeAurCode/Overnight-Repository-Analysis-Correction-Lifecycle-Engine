@@ -144,3 +144,22 @@ test("killed mid-repair with SIGKILL, the run resumes from Omega's journal witho
   assert.equal(v.writers.length, 2);
   assert.ok(events(runDir).some((e) => e.type === "attempt.interrupted"));
 });
+
+test("the HTML report is self-contained, escapes repo text, and adapts to a night without fixes", async () => {
+  const { renderHtml } = await import("../src/report/page.ts");
+  const attempt = { n: 1, counted: true, startedAt: "", branch: "", evidenceDir: "", epochId: "", baselineEpoch: "", baselineSha: "", decision: { verdict: "accept", failed: [], unchecked: [], reasons: [] }, pr: { number: 7, url: "https://github.com/me/shop/pull/7", createdAt: "", finalState: "ready" } };
+  const issue = { issueKey: "A", rule: "python:S7497", message: "<script>alert(1)</script>", file: "a.py", line: 3, qualities: ["RELIABILITY"], status: "verified", attempts: [attempt], finalReasons: [], issueUrl: "javascript:alert(1)" };
+  const state = { runId: "r", startedAt: "2026-12-20T22:00:00Z", finishedAt: "2026-12-21T04:00:00Z", stopReason: "done", target: { repo: "me/shop", prRepo: "me/shop" }, queue: ["A"], issues: { A: issue }, deferred: [{ rule: "python:S1", file: "b.py", reason: "ranked below the run's repair budget of 1", issueUrl: "https://sonarcloud.io/x" }], providers: { tiers: [] }, resumes: [] };
+  const render = (s: unknown, ok = true) => renderHtml({ state: s as RunState, ledger: { ok, entries: 5, headHash: "h", spanSeconds: 60, writers: [], errors: ok ? [] : ["line 3 changed"] } as never, ledgerPath: "events.jsonl", sonarHost: "", generatedAt: "2026-12-21T04:00:00Z" });
+  const html = render(state);
+  assert.match(html, /I fixed 1 problem while you slept/);
+  assert.match(html, /Tasks that ignored “stop”[\s\S]*Read these slowly/);
+  assert.match(html, /The limit was 1 fix</);
+  assert.ok(!/<script|javascript:/i.test(html), "no scripts, and no links that run one");
+  assert.ok(!/(?:src|href)="https?:\/\/fonts/.test(html) && html.includes("data:font/woff2"), "the font is embedded");
+  const bad = render({ ...state, issues: { A: { ...issue, status: "rejected", finalReasons: ["1 test newly failing"] } } }, false);
+  assert.match(bad, /No fix made it through/);
+  assert.match(bad, /This one is broken: line 3 changed/);
+  assert.match(bad, /data-mood="think"/);
+  assert.match(render({ ...state, queue: [], stopReason: "preflight failed: git" }), /I couldn’t start/);
+});

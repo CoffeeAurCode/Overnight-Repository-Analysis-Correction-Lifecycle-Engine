@@ -35,8 +35,6 @@ test("the observer tracks phase, the current attempt and step, and waits", () =>
   assert.equal(status.phase, "finished");
   assert.equal(status.metrics.waitedMs, 360_000);
   assert.deepEqual(status.metrics.steps.map((s: { step: string; totalMs: number }) => [s.step, s.totalMs]), [["repair", 360_000]]);
-  assert.match(readFileSync(join(dir, "live.html"), "utf8"), /<span class="phase">finished<\/span>/);
-  assert.ok(!readFileSync(join(dir, "live.html"), "utf8").includes('http-equiv="refresh"'), "a finished run's page stops refreshing");
   assert.deepEqual(lines.map((l) => l.slice(0, 8)), ["22:00:00", "22:00:01", "22:03:00", "22:03:01", "22:03:02", "22:09:02", "22:12:00", "22:12:01", "22:30:00"]);
   assert.match(lines.find((l) => l.includes("■"))!, /I-1 attempt 1: ACCEPT: verified/);
 });
@@ -50,6 +48,16 @@ test("a run that stopped writing events is reported as stalled", () => {
   assert.equal(stale.stalled, true);
   assert.match(renderStatusText(obs.snapshot, new Date("2026-12-20T22:20:00.000Z")), /STALLED/);
   assert.equal(liveness({ ...obs.snapshot, pid: 2 ** 22 + 12345 }, new Date("2026-12-20T22:01:00.000Z")).processAlive, false);
+});
+
+test("a run that was stopped hard says so, instead of staying on \"stopping\"", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-obs-"));
+  const obs = new RunObserver({ runDir: dir, runId: "r1", heartbeatSeconds: 300, getState: () => undefined, console: null });
+  obs.onEvent(ev("run.stop_requested", "2026-12-20T22:00:00.000Z", { by: "SIGINT" }));
+  obs.onEvent(ev("run.killed", "2026-12-20T22:00:01.000Z", { signal: "SIGINT" }));
+  const status = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+  assert.equal(status.phase, "stopped");
+  assert.equal(liveness(status, new Date("2026-12-21T22:00:00.000Z")).stalled, false);
 });
 
 test("metrics come from the log alone; noisy events stay off the console", () => {

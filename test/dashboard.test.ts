@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { renderDashboard, width } from "../src/observe/dashboard.ts";
+import { changedLines, clean, NightFeed, type FeedItem, type Mood } from "../src/observe/feed.ts";
+import { MUG_ROWS, MUG_WIDTH, mugFrame } from "../src/observe/pixel-mug.ts";
+
+const START = Date.parse("2026-12-20T22:00:00.000Z");
+function setup() {
+  const runDir = mkdtempSync(join(tmpdir(), "oracle-dash-"));
+  let t = START;
+  const feed = new NightFeed({ runDir, now: () => t, issue: (key) => ({ file: `app/${key}.py`, line: 7, message: `Problem in ${key}` }) });
+  const ev = (type: string, data: unknown = {}) => {
+    t += 1000;
+    feed.apply({ type, at: new Date(t).toISOString(), data: data as never });
+  };
+  const last = () => feed.items.at(-1) as FeedItem;
+  return { runDir, feed, ev, last, later: (ms: number) => void (t += ms) };
+}
+const ANSI = /\x1b\[[0-9;?]*[a-zA-Z]/g;
+const text = (feed: NightFeed, columns = 120, rows = 44, details = false) => renderDashboard(feed, { columns, rows, frame: 5, now: START, details }).join("\n").replace(ANSI, "");
+const attempt = { scope: "attempt", issue: "A", attempt: 1 };
+
+test("start-up checks appear one by one, and a failed one stops the story there", () => {
+  const { feed, ev } = setup();
+  ev("run.started", { deadline: "2026-12-21T04:00:00.000Z", target: { repo: "me/shop" } });
+  const checks = [{ name: "git", ok: true, detail: "git version 2", fatal: true }, { name: "SONAR_TOKEN", ok: false, detail: "missing: put it in .env", fatal: true }];
+  feed.onCheck(checks[0]!, new Date(START).toISOString());
+  assert.match(text(feed), /✓ Git {2}git version 2/);
+  assert.equal(feed.scene().head, "Checking everything is ready");
+  feed.onCheck(checks[1]!, new Date(START).toISOString());
+  ev("preflight", checks);
+  assert.equal(feed.items[0]!.lines.length, 2, "the summary event does not repeat checks that were already shown");
+  ev("run.finished", { stopReason: "preflight failed: SONAR_TOKEN" });
+  assert.match(text(feed), /Can’t start: 1 check failed/);
+  assert.deepEqual([feed.scene().mood, feed.scene().head], ["oops", "Can’t start yet"]);
+});
+
+test("the mug follows the work, and the tally only counts recorded verdicts", () => {
+  const { feed, ev, later } = setup();
+  const moods: Mood[] = [];
+  const look = () => void moods.push(feed.scene().mood);
+  ev("run.started", { target: { repo: "me/shop" }, config: { tests: { baselineRuns: 2 } } });
+  ev("step.started", { scope: "setup", epoch: "baseline-1", step: "baseline-tests" });
+  look();
+  ev("step.finished", { scope: "setup", epoch: "baseline-1", step: "baseline-tests", ok: true, durationMs: 60_000 });
+  ev("step.started", { scope: "setup", epoch: "baseline-1", step: "baseline-scan" });
+  look();
+  ev("baseline.pinned", { epoch: "baseline-1", sha: "abcdef123", subject: "init", openIssues: 9, tests: { configured: true, ran: true, runs: 2, total: 40, failing: 1 } });
+  ev("queue.ranked", { queued: [{ key: "A" }, { key: "B" }], deferred: 7 });
+  assert.match(text(feed), /40 tests ran twice, 1 already failing before me/);
+  assert.match(text(feed), /Picked 2 to fix, left 7 for later/);
+
+  ev("attempt.started", { issue: "A", attempt: 1, file: "app/A.py" });
+  ev("step.started", { ...attempt, step: "repair" });
+  look();
+  ev("step.finished", { ...attempt, step: "repair", ok: true, durationMs: 5000 });
+  ev("step.started", { ...attempt, step: "tests" });
+  look();
+  ev("step.finished", { ...attempt, step: "tests", ok: true, durationMs: 5000 });
+  assert.match(text(feed), /Tests finished/);
+  assert.doesNotMatch(text(feed), /nothing new broke/, "a finished test step is not called a success before its result is known");
+  assert.equal(feed.tally.verified, 0);
+  ev("attempt.step", { ...attempt, step: "tests", status: "succeeded", ran: true, total: 40, newlyFailing: ["t::x"] });
+  ev("attempt.finished", { issue: "A", attempt: 1, verdict: "reject", reasons: ["1 test newly failing"] });
+  look();
+  assert.match(text(feed), /✗ 40 tests ran, 1 newly failing[\s\S]*✗ Thrown away, nothing was pushed/);
+  later(20_000);
+
+  ev("wait.started", { until: "2026-12-20T23:00:00.000Z", reason: "pacing: spreading repairs across the run" });
+  look();
+  ev("wait.ended", { reason: "pacing: spreading repairs across the run" });
+  ev("attempt.started", { issue: "B", attempt: 1, file: "app/B.py" });
+  assert.match(text(feed), /Fix 2 of 2: app\/B\.py:7/);
+  ev("attempt.finished", { issue: "B", attempt: 1, verdict: "accept", pr: { number: 4 } });
+  look();
+  assert.deepEqual(moods, ["test", "scan", "code", "test", "oops", "sleep", "happy"]);
+  assert.deepEqual(feed.tally, { verified: 1, rejected: 1, escalated: 0, left: 0, total: 2 });
+});
+
+test("a retry keeps the issue in the queue, and a skipped step leaves no line", () => {
+  const { feed, ev, last } = setup();
+  ev("queue.ranked", { queued: [{ key: "A" }], deferred: 0 });
+  ev("attempt.started", { issue: "A", attempt: 1 });
+  ev("step.started", { ...attempt, step: "verify" });
+  ev("step.finished", { ...attempt, step: "verify", ok: true, durationMs: 1, skipped: "earlier check failed" });
+  assert.equal(last().lines.some((l) => l.step === "verify"), false);
+  ev("attempt.finished", { issue: "A", attempt: 1, verdict: "retry", reasons: [] });
+  assert.deepEqual([feed.tally.left, feed.tally.total], [1, 1]);
+});
+
+test("running steps show live progress from the files they write", () => {
+  const { runDir, feed, ev, last } = setup();
+  ev("run.started", { config: { tests: { baselineRuns: 2 } } });
+  const dir = join(runDir, "baselines", "baseline-1");
+  mkdirSync(dir, { recursive: true });
+  ev("step.started", { scope: "setup", epoch: "baseline-1", step: "baseline-tests" });
+  feed.poll();
+  writeFileSync(join(dir, "baseline-tests.log"), "......... [ 40%]\n....");
+  feed.poll();
+  assert.equal(last().lines[0]!.progress, 0.4);
+  appendFileSync(join(dir, "baseline-tests.log"), "..... [ 80%]\n");
+  feed.poll();
+  assert.equal(last().lines[0]!.progress, 0.8, "a line that was half-written before is read once it is complete");
+  writeFileSync(join(dir, "baseline-2-tests.log"), "..... [ 10%]\n");
+  feed.poll();
+  assert.deepEqual([last().lines[0]!.progress, last().lines[0]!.note], [0.1, "round 2 of 2"]);
+});
+
+test("the agent's edits show as a diff, then fold away unless details are on", () => {
+  const { runDir, feed, ev } = setup();
+  const dir = join(runDir, "attempts", "A", "a1");
+  mkdirSync(dir, { recursive: true });
+  ev("queue.ranked", { queued: [{ key: "A" }], deferred: 0 });
+  ev("attempt.started", { issue: "A", attempt: 1 });
+  ev("step.started", { ...attempt, step: "repair" });
+  const call = (name: string, args: unknown) => `${JSON.stringify({ type: "tool_call_started", data: { name, arguments: args } })}\n`;
+  writeFileSync(join(dir, "tirion-events.jsonl"), `not json "tool_call_\n${call("read_slice", { path: "app/A.py", start_line: 1, end_line: 9 })}${call("shell", { command: "\"C:/my tools/python.exe\" -m py_compile a.py" })}${call("apply_patch", { operations: [{ path: "app/A.py", search: "x = 1\n  f\"oops\"\n", replace: "x = 1\n  raise ValueError(\"oops\")\n" }] })}`);
+  feed.poll();
+  const live = text(feed);
+  assert.match(live, /Read A\.py {2}lines 1 to 9[\s\S]*Run python -m py_compile a\.py[\s\S]*Edit A\.py {2}\+1 -1[\s\S]*- f"oops"[\s\S]*\+ raise ValueError\("oops"\)/);
+  ev("step.finished", { ...attempt, step: "repair", ok: true, durationMs: 1000 });
+  ev("attempt.finished", { issue: "A", attempt: 1, verdict: "accept", pr: null });
+  assert.doesNotMatch(text(feed), /raise ValueError/);
+  assert.match(text(feed, 120, 44, true), /raise ValueError/);
+});
+
+test("text from repos and tools cannot control the terminal", () => {
+  assert.equal(clean("a\x1b[2Jb\x1b]0;title\x07c\r\nd\u202ee"), "abcde");
+  const { feed, ev } = setup();
+  ev("sync.new_commits", { subject: "hi\x1b[2J\x07", to: "abc" });
+  assert.ok(!renderDashboard(feed, { columns: 100, rows: 40, frame: 0, now: START }).join("").includes("\x1b[2J"));
+});
+
+test("every row fits the terminal exactly, at any size", () => {
+  const { feed, ev } = setup();
+  ev("run.started", { deadline: "2026-12-21T04:00:00.000Z" });
+  ev("queue.ranked", { queued: [{ key: "A" }], deferred: 0 });
+  ev("attempt.started", { issue: "A", attempt: 1 });
+  ev("attempt.finished", { issue: "A", attempt: 1, verdict: "escalate", reasons: ["日本語 ".repeat(60)] });
+  for (const [columns, rows] of [[200, 60], [120, 40], [80, 24], [60, 20], [40, 12]] as const) {
+    const screen = renderDashboard(feed, { columns, rows, frame: 3, now: START, scroll: 3 });
+    assert.equal(screen.length, rows, `${columns}x${rows}`);
+    for (const line of screen) assert.equal(width(line), columns, `${columns}x${rows}: ${line.replace(ANSI, "")}`);
+  }
+  for (const mood of ["scan", "think", "code", "test", "happy", "oops", "sleep"] as const) {
+    for (let f = 0; f < 60; f++) {
+      const mug = mugFrame(mood, f);
+      assert.equal(mug.length, MUG_ROWS);
+      assert.ok(mug.every((l) => width(l) === MUG_WIDTH));
+    }
+  }
+});
+
+test("only the lines that really changed are shown", () => {
+  assert.deepEqual(changedLines("a\nb\nc\n", "a\nB\nc\n").map((l) => l.text), ["- b", "+ B"]);
+  assert.deepEqual(changedLines("a\n", "a\n    raise\n").map((l) => l.text), ["+ raise"]);
+});

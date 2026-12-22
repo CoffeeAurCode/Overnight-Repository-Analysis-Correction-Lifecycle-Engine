@@ -14,14 +14,15 @@ import { ghStatus, repoVisibility } from "../github.ts";
 import { gitVersion } from "../git.ts";
 import { initialProviderState, reconcileProviderState } from "../repair/providers.ts";
 import { tirionVersion } from "../repair/tirion.ts";
-import { renderHtml, renderMarkdown } from "../report/morning.ts";
+import { renderMarkdown } from "../report/morning.ts";
+import { renderHtml } from "../report/page.ts";
 import { SonarClient } from "../sonar/client.ts";
 import { stableStringify, toJson } from "../util/json.ts";
 import { keepAwake } from "../util/awake.ts";
 import { run as runProcess } from "../util/proc.ts";
 import { closeOut, mergeQueue, nextBaselineEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
 import { realPorts, type Ports } from "./ports.ts";
-import { loadState, newRunId, saveState, type RunState } from "./state.ts";
+import { loadState, newRunId, saveState, type IssueRecord, type RunState } from "./state.ts";
 
 export const ORACLE_VERSION = "0.1.0";
 
@@ -34,9 +35,13 @@ export interface Check {
 }
 
 /** Preflight: everything a run needs, checked before any work or model quota is spent. */
-export async function preflight(config: OracleConfig, env: NodeJS.ProcessEnv = process.env): Promise<Check[]> {
+export async function preflight(config: OracleConfig, env: NodeJS.ProcessEnv = process.env, onCheck?: (check: Check) => void): Promise<Check[]> {
   const checks: Check[] = [];
-  const add = (name: string, ok: boolean, detail: string, fatal = true) => checks.push({ name, ok, detail, fatal });
+  const add = (name: string, ok: boolean, detail: string, fatal = true) => {
+    const check = { name, ok, detail, fatal };
+    checks.push(check);
+    onCheck?.(check);
+  };
   const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
   add("Node.js >= 22.18", major > 22 || (major === 22 && minor >= 18), `node ${process.versions.node}`);
   const gitV = await gitVersion();
@@ -102,7 +107,18 @@ export interface StartOptions {
   /** Install SIGINT/SIGTERM handlers (off in tests). */
   handleSignals?: boolean;
   /** Live console lines (default: stdout; null for silence) and whether heartbeats are echoed. */
-  observe?: { console?: ((line: string) => void) | null; verbose?: boolean };
+  observe?: {
+    console?: ((line: string) => void) | null;
+    verbose?: boolean;
+    /** Called once the run folder is known; the returned view sees every event and preflight check. */
+    attach?: (run: { runDir: string; issue: (key: string) => IssueRecord | undefined }) => RunView;
+  };
+}
+
+/** A read-only view of a run (the terminal dashboard). Its errors never reach the run. */
+export interface RunView {
+  event(entry: LedgerEntry): void;
+  check(check: Check, at: string): void;
 }
 
 export async function startRun(options: StartOptions): Promise<{ runDir: string; state: RunState; reportPath: string }> {
@@ -154,11 +170,26 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     ...(options.observe?.console !== undefined ? { console: options.observe.console } : {}),
     ...(options.observe?.verbose ? { verboseConsole: true } : {})
   });
-  if (existsSync(eventsPath)) observer.replay(readEvents(eventsPath));
+  const view = options.observe?.attach?.({ runDir, issue: (key) => state.issues[key] });
+  const safely = (fn: () => void) => {
+    try {
+      fn();
+    } catch {
+      // A view must never break the run.
+    }
+  };
+  if (existsSync(eventsPath)) {
+    const past = readEvents(eventsPath);
+    observer.replay(past);
+    if (view) safely(() => past.forEach((entry) => view.event(entry)));
+  }
   const ledger = Ledger.open(eventsPath, {
     runId: state.runId,
     redactor: Redactor.fromEnv(["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]),
-    onAppend: observer.onEvent,
+    onAppend: (entry) => {
+      observer.onEvent(entry);
+      if (view) safely(() => view.event(entry));
+    },
     ...(options.ports ? { now: options.ports.now } : {})
   });
   const awake = options.handleSignals === false ? { method: "not requested", release() {} } : keepAwake();
@@ -185,7 +216,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   print(`${resuming ? "resuming" : "starting"} run ${state.runId} in ${runDir} (until ${state.deadline})`);
 
   if (!options.skipPreflight && !resuming) {
-    const checks = await preflight(config);
+    const checks = await preflight(config, process.env, (check) => view && safely(() => view.check(check, now().toISOString())));
     ledger.append("preflight", toJson(checks));
     for (const c of checks) print(`${c.ok ? "ok  " : c.fatal ? "FAIL" : "warn"} ${c.name}: ${c.detail}`);
     const fatal = checks.filter((c) => !c.ok && c.fatal);

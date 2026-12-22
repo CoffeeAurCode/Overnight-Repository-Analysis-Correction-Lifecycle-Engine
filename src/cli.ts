@@ -5,22 +5,28 @@ import { join, resolve } from "node:path";
 import { ConfigError, loadConfig } from "./config.ts";
 import { verifyLedger } from "./evidence/ledger.ts";
 import { duration } from "./report/morning.ts";
-import { ORACLE_VERSION, preflight, readEvents, startRun, writeReport } from "./run/driver.ts";
+import { canShowDashboard, Dashboard } from "./observe/dashboard.ts";
+import { NightFeed } from "./observe/feed.ts";
+import { ORACLE_VERSION, preflight, readEvents, startRun, writeReport, type StartOptions } from "./run/driver.ts";
 import { clockOf, describeEvent } from "./observe/describe.ts";
 import { renderStatusText, type LiveStatus } from "./observe/observer.ts";
-import { loadState } from "./run/state.ts";
+import { loadState, type RunState } from "./run/state.ts";
 
 const HELP = `O.R.A.C.L.E ${ORACLE_VERSION}: Overnight Repository Analysis Correction Lifecycle Engine
 
 Usage:
   oracle doctor   [--config <file>]          check everything a run needs, spending nothing
-  oracle run      [--config <file>] [--verbose]  start a run (discover, repair, verify, decide, report)
+  oracle run      [--config <file>] [--plain]  start a run; the terminal becomes its live dashboard
   oracle resume   <run folder> [--config ..]  continue a run that crashed or was stopped hard
-  oracle status   <run folder>               what a run is doing right now (also: <run folder>/live.html)
-  oracle watch    <run folder> [--verbose]   follow a run's events live, from another terminal
+  oracle status   <run folder>               what a run is doing right now, in a few lines
+  oracle watch    <run folder> [--plain]     the same dashboard for a run in another terminal
+  oracle replay   <run folder> [--speed <n>] play a past run back in the dashboard (default 60x)
   oracle stop     <run folder>               ask a running run to finish its current step and report
   oracle report   <run folder> [--config ..]  rewrite report.md / report.html from the run's records
   oracle verify-log <run folder | events.jsonl>  recompute the evidence log's hash chain
+
+--plain prints simple log lines instead of the dashboard (--verbose adds heartbeats). That is also
+what you get when the output is not a terminal, for example when it goes to a file.
 
 The config defaults to ./oracle.config.json; secrets come from the environment or a .env next to it.`;
 
@@ -29,7 +35,7 @@ function option(args: string[], name: string): string | undefined {
   return at >= 0 ? args[at + 1] : undefined;
 }
 
-const VALUE_FLAGS = new Set(["--config"]);
+const VALUE_FLAGS = new Set(["--config", "--speed"]);
 function positional(args: string[]): string[] {
   return args.filter((arg, i) => !arg.startsWith("--") && !VALUE_FLAGS.has(args[i - 1] ?? ""));
 }
@@ -55,6 +61,82 @@ async function watch(dir: string, verbose: boolean): Promise<number> {
   }
 }
 
+const wantsDashboard = (args: string[]) => canShowDashboard() && !args.includes("--plain") && !args.includes("--verbose");
+
+/** Runs (or resumes) a night with the dashboard on screen, or with plain lines when there is none. */
+async function runNight(options: StartOptions, args: string[]): Promise<RunState> {
+  if (!wantsDashboard(args)) return (await startRun({ ...options, observe: { verbose: args.includes("--verbose") } })).state;
+  let dashboard: Dashboard | undefined;
+  try {
+    const { state } = await startRun({
+      ...options,
+      print: () => undefined,
+      observe: {
+        console: null,
+        attach: ({ runDir, issue }) => {
+          const feed = new NightFeed({ runDir, issue });
+          dashboard = new Dashboard({
+            feed,
+            runDir: () => runDir,
+            onInterrupt: () => {
+              // The run installs its own handler once there is work to finish; before that, just leave.
+              if (process.listenerCount("SIGINT") > 0) process.emit("SIGINT", "SIGINT");
+              else process.exit(130);
+            }
+          });
+          dashboard.start();
+          return { event: (entry) => feed.apply(entry), check: (check, at) => feed.onCheck(check, at) };
+        }
+      }
+    });
+    return state;
+  } finally {
+    dashboard?.close();
+  }
+}
+
+/** Shows another run in the dashboard: live (speed 0) or played back `speed` times faster. */
+async function follow(dir: string, speed: number): Promise<number> {
+  const file = join(dir, "events.jsonl");
+  if (!existsSync(file)) throw new ConfigError(`No evidence log in ${dir}`);
+  let state = loadState(join(dir, "state.json"));
+  const issue = (key: string) => {
+    if (!state?.issues[key]) state = loadState(join(dir, "state.json"));
+    return state?.issues[key];
+  };
+  const feed = new NightFeed({ runDir: dir, issue });
+  let leave = () => {};
+  const left = new Promise<"left">((done) => (leave = () => done("left")));
+  // In a replay the clock runs `speed` times faster, starting from each event's own time.
+  let mark = { run: Date.now(), wall: Date.now() };
+  const clock = () => (speed > 0 ? mark.run + (Date.now() - mark.wall) * speed : Date.now());
+  const dashboard = new Dashboard({ feed, runDir: () => dir, onInterrupt: leave, clock, watching: true });
+  const pause = (ms: number) => Promise.race([left, new Promise<void>((done) => setTimeout(done, ms))]);
+  dashboard.start();
+  try {
+    if (speed > 0) {
+      const entries = readEvents(file);
+      for (const [i, entry] of entries.entries()) {
+        const gap = i === 0 ? 0 : Date.parse(entry.at) - Date.parse(entries[i - 1]!.at);
+        if (gap > 0 && (await pause(Math.min(gap / speed, 6000))) === "left") return 0;
+        mark = { run: Date.parse(entry.at), wall: Date.now() };
+        feed.apply(entry);
+      }
+    } else {
+      for (let seen = 0; !feed.finished && !feed.killed; ) {
+        const entries = readEvents(file);
+        for (const entry of entries.slice(seen)) feed.apply(entry);
+        seen = entries.length;
+        if ((await pause(1000)) === "left") return 0;
+      }
+    }
+    await pause(speed > 0 ? 5000 : 0);
+    return 0;
+  } finally {
+    dashboard.close();
+  }
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   const configPath = resolve(option(rest, "--config") ?? "oracle.config.json");
@@ -75,16 +157,24 @@ export async function main(argv: string[]): Promise<number> {
       case "watch": {
         const dir = positional(rest)[0];
         if (!dir) throw new ConfigError("oracle watch needs a run folder");
-        return await watch(resolve(dir), rest.includes("--verbose"));
+        return wantsDashboard(rest) ? await follow(resolve(dir), 0) : await watch(resolve(dir), rest.includes("--verbose"));
+      }
+      case "replay": {
+        const dir = positional(rest)[0];
+        if (!dir) throw new ConfigError("oracle replay needs a run folder");
+        if (!canShowDashboard()) throw new ConfigError("oracle replay needs a real terminal; use `oracle watch --plain` for text");
+        const speed = Number(option(rest, "--speed") ?? 60);
+        if (!(speed > 0)) throw new ConfigError("--speed must be a number above 0");
+        return await follow(resolve(dir), speed);
       }
       case "run": {
-        const { state } = await startRun({ config: loadConfig(configPath), observe: { verbose: rest.includes("--verbose") } });
+        const state = await runNight({ config: loadConfig(configPath) }, rest);
         return state.stopReason?.startsWith("preflight failed") ? 1 : 0;
       }
       case "resume": {
         const dir = positional(rest)[0];
         if (!dir) throw new ConfigError("oracle resume needs the run folder");
-        await startRun({ config: loadConfig(configPath), resumeDir: resolve(dir), observe: { verbose: rest.includes("--verbose") } });
+        await runNight({ config: loadConfig(configPath), resumeDir: resolve(dir) }, rest);
         return 0;
       }
       case "stop": {

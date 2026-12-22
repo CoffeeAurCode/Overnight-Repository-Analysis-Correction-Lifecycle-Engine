@@ -131,20 +131,29 @@ node bin/oracle.mjs doctor
 node bin/oracle.mjs run
 ```
 
+The terminal turns into a live dashboard. The mug on top shows what kind of work is going on (searching, thinking, coding, checking, on a break), with one plain sentence about it. Below it, every step appears as it happens: the start-up checks, test progress, the files the agent reads, and its edits as a diff. The score stays at the bottom.
+
+| Key | What it does |
+|---|---|
+| `Ctrl+C` | finish the current step, write the report and stop; press it again to quit at once |
+| `↑` `↓` `PgUp` `PgDn` `End` | scroll through the night |
+| `Ctrl+O` | show or hide details |
+
+Use `--plain` for simple log lines. You also get those when the output goes to a file or `NO_COLOR` is set.
+
 The run lasts `run.durationHours` (6 by default), or less if it runs out of work. Keep the machine plugged in. While the run is going, it asks the OS not to idle-sleep, but closing a laptop lid can still suspend it.
 
 From a second terminal:
 
 ```bash
 node bin/oracle.mjs status  runs/<run-id>    # phase, current issue and step, counts
-node bin/oracle.mjs watch   runs/<run-id>    # follow events live
+node bin/oracle.mjs watch   runs/<run-id>    # the same dashboard, from another terminal
+node bin/oracle.mjs replay  runs/<run-id>    # play a past run back at 60x (--speed 200)
 node bin/oracle.mjs stop    runs/<run-id>    # finish the current step, then write the report
 node bin/oracle.mjs resume  runs/<run-id>    # continue after a crash or a hard stop
 node bin/oracle.mjs report  runs/<run-id>    # rebuild report.md / report.html
 node bin/oracle.mjs verify-log runs/<run-id> # recompute the evidence log's hash chain
 ```
-
-You can also open `runs/<run-id>/live.html` in a browser. It refreshes itself.
 
 ### What a run leaves behind
 
@@ -153,7 +162,7 @@ runs/<run-id>/
   events.jsonl   hash-chained evidence log (the source of truth)
   journal.jsonl  Omega durable-task journal (what resume replays)
   state.json     queue, issues, attempts, provider state
-  status.json    live status; live.html renders it
+  status.json    live status, for `status` and scripts
   baselines/     test reports and scans of each pinned baseline
   attempts/<issue>/a<n>/
                  task.md, Tirion's command, events, result and answer,
