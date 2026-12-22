@@ -15,11 +15,15 @@ import {
   chainProvider,
   DEFAULT_MODELS,
   groqProviderFactory,
+  MAX_REQUESTS,
+  realSleep,
+  RequestCapError,
   scrub,
   type AgentRole,
   type Cooldowns,
   type ModelCallRecord,
-  type ProviderFactory
+  type ProviderFactory,
+  type Sleep
 } from "./models.ts";
 import { INSTRUCTIONS, renderPrepareInput, renderReviewInput, type RepairFinding, type ReviewInput } from "./prompts.ts";
 
@@ -41,6 +45,10 @@ export interface TeamOptions {
   cooldowns?: Cooldowns;
   /** Clock in ms, for tests. */
   now?: () => number;
+  /** Waits out a short 429; tests pass a fake that records the wait. */
+  sleep?: Sleep;
+  /** Hard cap on model requests per call, failed ones included. Default 8. */
+  maxRequests?: number;
 }
 
 // ------------------------------------------------------------------------------------- Trace
@@ -160,6 +168,14 @@ function reportedReasons(messages: readonly Message[], count: number): string[] 
   return count > 0 ? reasons.slice(-count) : [];
 }
 
+/** The cap error, however Omega wrapped it on the way out. */
+function findCap(error: unknown): boolean {
+  for (let e: unknown = error, depth = 0; e && depth < 4; depth += 1, e = (e as { cause?: unknown }).cause) {
+    if (e instanceof RequestCapError || (e as { name?: unknown }).name === "RequestCapError") return true;
+  }
+  return error instanceof Error && /request cap reached/.test(error.message);
+}
+
 const agentDefinition = (role: AgentRole, name: string, handoffs?: AgentRole[]): OmegaAgent =>
   agent({ id: role, name, instructions: INSTRUCTIONS[role], model: chainId(role), tools: [], ...(handoffs && handoffs.length > 0 ? { handoffs } : {}) });
 
@@ -175,7 +191,7 @@ interface Outcome<T> {
  */
 async function converse<T>(
   options: TeamOptions,
-  conversation: { entry: AgentRole; input: string; retryLeft: boolean; interpret: (final: Final) => Interpreted<T>; dropped: () => string[] }
+  conversation: { entry: AgentRole; input: string; retryLeft: boolean; roles: AgentRole[]; interpret: (final: Final) => Interpreted<T>; dropped: () => string[] }
 ): Promise<Outcome<T>> {
   const now = options.now ?? Date.now;
   const startedAt = now();
@@ -195,17 +211,23 @@ async function converse<T>(
       cooldowns: options.cooldowns ?? new Map<string, number>(),
       signal: controller.signal,
       now,
-      calls
+      calls,
+      deadline: startedAt + timeoutMs,
+      sleep: options.sleep ?? realSleep,
+      maxRequests: options.maxRequests ?? MAX_REQUESTS
     };
-    const roles: AgentRole[] = ["scout", "planner", "engineer", "verifier"];
+    const definitions: Record<AgentRole, OmegaAgent> = {
+      scout: agentDefinition("scout", "Quality Scout", ["planner"]),
+      planner: agentDefinition("planner", "Repair Planner", ["engineer"]),
+      engineer: agentDefinition("engineer", "Repair Engineer"),
+      verifier: agentDefinition("verifier", "Verifier", conversation.retryLeft ? ["planner"] : [])
+    };
+    // Only the agents this call can reach are registered, and Omega's default agent-to-agent asking is
+    // off: the one tool a model may be offered is omega_handoff, so agents hand off instead of questioning each other.
     const app = createOmega({
-      providers: roles.map((role) => chainProvider(role, chainOptions)),
-      agents: [
-        agentDefinition("scout", "Quality Scout", ["planner"]),
-        agentDefinition("planner", "Repair Planner", ["engineer"]),
-        agentDefinition("engineer", "Repair Engineer"),
-        agentDefinition("verifier", "Verifier", conversation.retryLeft ? ["planner"] : [])
-      ]
+      providers: conversation.roles.map((role) => chainProvider(role, chainOptions)),
+      agents: conversation.roles.map((role) => definitions[role]),
+      askAgents: false
     });
 
     const observed = () => calls.filter((c) => c.ok && c.handoff).map((c) => c.handoff!);
@@ -240,7 +262,7 @@ async function converse<T>(
     return { result: { ok: true, value: interpreted.value }, trace: trace() };
   } catch (error) {
     const timedOut = controller.signal.aborted;
-    const reason = timedOut ? `timed out after ${timeoutMs} ms` : scrub(error instanceof Error ? error.message : String(error));
+    const reason = findCap(error) ? `the request cap was reached (${options.maxRequests ?? MAX_REQUESTS} model requests) without a usable answer` : timedOut ? `timed out after ${timeoutMs} ms` : scrub(error instanceof Error ? error.message : String(error));
     return { result: { ok: false, reason }, trace: trace() };
   } finally {
     clearTimeout(timer);
@@ -257,6 +279,7 @@ export async function prepareRepair(input: RepairFinding, options: TeamOptions =
   try {
     const outcome = await converse<Prepared>(options, {
       entry: "scout",
+      roles: ["scout", "planner", "engineer"],
       input: renderPrepareInput(input),
       retryLeft: false,
       dropped: () => dropped,
@@ -290,6 +313,7 @@ export async function reviewRepair(input: ReviewInput, options: TeamOptions = {}
   try {
     const outcome = await converse<Reviewed>(options, {
       entry: "verifier",
+      roles: ["verifier", "planner", "engineer"],
       input: renderReviewInput(input),
       retryLeft: input.attemptsUsed < input.maxAttempts,
       dropped: () => dropped,

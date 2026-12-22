@@ -76,6 +76,59 @@ function handoffOf(response: ModelResponse): { to: string; reason: string } | un
   return typeof to === "string" ? { to, reason: typeof reason === "string" ? reason : "" } : undefined;
 }
 
+/** The most model requests one call may make, retries and fallbacks included, whatever the time limit says. */
+export const MAX_REQUESTS = 8;
+/** A 429 that says how long to wait is waited out once, but only when the wait is this short. */
+export const MAX_WAIT_MS = 20_000;
+
+/** Thrown when the request cap is reached; it ends the whole call, not just one model. */
+export class RequestCapError extends Error {
+  readonly limit: number;
+  constructor(limit: number) {
+    super(`request cap reached: ${limit} model requests made without a usable answer`);
+    this.limit = limit;
+    this.name = "RequestCapError";
+  }
+}
+
+export type Sleep = (ms: number, signal: AbortSignal) => Promise<void>;
+
+export const realSleep: Sleep = (ms, signal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: MINUTE_MS, h: 60 * MINUTE_MS };
+
+/** How long a rate-limit error says to wait, in ms: a field, a Retry-After header, or "try again in 6.5s". */
+export function waitHint(error: unknown): number | undefined {
+  const e = error as { retryAfterMs?: unknown; retryAfter?: unknown; headers?: unknown; response?: { headers?: unknown } } | null;
+  if (typeof e?.retryAfterMs === "number" && e.retryAfterMs >= 0) return e.retryAfterMs;
+  if (typeof e?.retryAfter === "number" && e.retryAfter >= 0) return e.retryAfter * 1000;
+  for (const headers of [e?.headers, e?.response?.headers]) {
+    let raw: unknown;
+    if (headers && typeof (headers as { get?: unknown }).get === "function") raw = (headers as { get(name: string): unknown }).get("retry-after");
+    else if (headers && typeof headers === "object") raw = (headers as Record<string, unknown>)["retry-after"];
+    const seconds = typeof raw === "string" || typeof raw === "number" ? Number(raw) : NaN;
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  }
+  const text = error instanceof Error ? error.message : String(error);
+  const match = /(?:try again|retry)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)(?![a-z])\s*)+)/i.exec(text);
+  if (!match) return undefined;
+  let total = 0;
+  for (const [, amount, unit] of match[1]!.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h)(?![a-z])/gi)) total += Number(amount) * UNIT_MS[unit!.toLowerCase()]!;
+  return Math.ceil(total);
+}
+
 export interface ChainOptions {
   models: Record<AgentRole, string[]>;
   providerFor: ProviderFactory;
@@ -83,6 +136,10 @@ export interface ChainOptions {
   signal: AbortSignal;
   now: () => number;
   calls: ModelCallRecord[];
+  /** When the whole call must be over, on the `now` clock. */
+  deadline: number;
+  sleep: Sleep;
+  maxRequests: number;
 }
 
 /** The id the agents name as their model; the runtime looks the provider up by it. */
@@ -114,27 +171,36 @@ export function chainProvider(role: AgentRole, options: ChainOptions): ModelProv
           failures.push(`${model}: resting after a rate limit`);
           continue;
         }
-        const started = options.now();
-        const record: ModelCallRecord = { agent: role, model, ok: false, durationMs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-        options.calls.push(record);
-        try {
-          const response = await abortable(providerOf(model).generate(request), options.signal);
-          const usage = response.usage;
-          record.ok = true;
-          record.inputTokens = usage?.inputTokens ?? 0;
-          record.outputTokens = (usage?.outputTokens ?? 0) + (usage?.reasoningTokens ?? 0);
-          record.totalTokens = usage?.totalTokens ?? record.inputTokens + record.outputTokens;
-          const handoff = handoffOf(response);
-          if (handoff) record.handoff = handoff;
-          return response;
-        } catch (error) {
-          record.error = errorText(error);
-          failures.push(`${model}: ${record.error}`);
-          if (options.signal.aborted) throw error;
-          const rest = restFor(error);
-          if (rest > 0) options.cooldowns.set(model, options.now() + rest);
-        } finally {
-          record.durationMs = options.now() - started;
+        // A short 429 is normal on a free tier: wait it out once and ask the same model again.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (options.calls.length >= options.maxRequests) throw new RequestCapError(options.maxRequests);
+          const started = options.now();
+          const record: ModelCallRecord = { agent: role, model, ok: false, durationMs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          options.calls.push(record);
+          let wait: number | undefined;
+          try {
+            const response = await abortable(providerOf(model).generate(request), options.signal);
+            const usage = response.usage;
+            record.ok = true;
+            record.inputTokens = usage?.inputTokens ?? 0;
+            record.outputTokens = (usage?.outputTokens ?? 0) + (usage?.reasoningTokens ?? 0);
+            record.totalTokens = usage?.totalTokens ?? record.inputTokens + record.outputTokens;
+            const handoff = handoffOf(response);
+            if (handoff) record.handoff = handoff;
+            return response;
+          } catch (error) {
+            record.error = errorText(error);
+            failures.push(`${model}: ${record.error}`);
+            if (options.signal.aborted) throw error;
+            const rest = restFor(error);
+            const hint = rest > 0 ? waitHint(error) : undefined;
+            if (attempt === 0 && hint !== undefined && hint <= MAX_WAIT_MS && options.now() + hint < options.deadline) wait = hint;
+            else if (rest > 0) options.cooldowns.set(model, options.now() + Math.max(rest, hint ?? 0));
+          } finally {
+            record.durationMs = options.now() - started;
+          }
+          if (wait === undefined) break; // no usable wait hint: on to the next model
+          await options.sleep(wait, options.signal);
         }
       }
       throw new Error(`every model failed (${failures.join("; ").slice(0, 600)})`);

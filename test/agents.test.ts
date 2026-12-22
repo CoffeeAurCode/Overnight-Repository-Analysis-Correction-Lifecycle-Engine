@@ -116,6 +116,25 @@ test("handoffs in the trace are what Omega routed, not what the script wished fo
   assert.deepEqual(result.trace.handoffs, []);
 });
 
+/** The names of the tools a request offers the model. */
+const toolNames = (request: ModelRequest): string[] => request.tools.map((t) => t.name);
+
+test("the only tool a model is ever offered is omega_handoff, and only to an agent that may hand off", async () => {
+  const prepared = scripted(forward);
+  await prepareRepair(finding(), prepared.options);
+  assert.ok(prepared.calls.length >= 3);
+  for (const call of prepared.calls) {
+    const expected = call.agent === "engineer" ? [] : ["omega_handoff"];
+    assert.deepEqual(toolNames(call.request), expected, `${call.agent} was offered ${toolNames(call.request).join(", ")}`);
+  }
+  const reviewed = scripted(({ agent }) => (agent === "verifier" ? handoff("planner", "failed") : agent === "planner" ? handoff("engineer", "plan") : answer(JSON.stringify(ORDER))));
+  await reviewRepair(review(), reviewed.options);
+  const final = scripted(() => answer('{"verdict":"confirm","reasons":[]}'));
+  await reviewRepair(review({ attemptsUsed: 2 }), final.options);
+  for (const call of [...reviewed.calls, ...final.calls]) for (const name of toolNames(call.request)) assert.equal(name, "omega_handoff", `${call.agent} was offered ${name}`);
+  assert.deepEqual(toolNames(final.calls[0]!.request), [], "no retry left: no handoff tool either");
+});
+
 test("the scout can answer needs_person, and then nothing else runs", async () => {
   const { options, calls } = scripted(() => answer('{"decision":"needs_person","reason":"The fix needs a design decision."}'));
   const result = await prepareRepair(finding(), options);
@@ -182,6 +201,102 @@ test("a 429 falls back to the next model in the list and says so in the trace", 
   assert.match(scout.fallbacks[0]!.error, /429/);
   // The 20b model is resting now: the engineer (also a 20b agent) does not ask it again.
   assert.equal(calls.filter((c) => c.model === "groq:openai/gpt-oss-20b").length, 1);
+});
+
+test("a call makes at most 8 model requests, whatever the time limit, and says why", async () => {
+  // Every answer is a valid-looking handoff loop that never ends in a usable answer; failures count too.
+  const { options, calls } = scripted(() => answer("still not json"));
+  const capped = await prepareRepair(finding(), { ...options, maxRequests: 1 });
+  assert.equal(capped.kind, "unavailable");
+  if (capped.kind === "unavailable") assert.match(capped.reason, /request cap was reached \(1 model requests\)/);
+  assert.equal(calls.length, 1);
+
+  const failing = scripted(() => {
+    throw Object.assign(new Error("503 service unavailable"), { status: 503 });
+  });
+  const result = await prepareRepair(finding(), { ...failing.options, maxRequests: 8, timeoutMs: 600_000 });
+  assert.equal(result.kind, "unavailable");
+  assert.ok(failing.calls.length <= 8);
+  assert.ok(result.trace.requests <= 8);
+
+  // The default cap is 8: a looping team is stopped there.
+  let n = 0;
+  const loop = scripted(({ agent }) => {
+    n += 1;
+    return agent === "scout" ? handoff("planner", "go") : agent === "planner" ? handoff("engineer", "go") : answer(`bad ${n}`);
+  });
+  const looped = await prepareRepair(finding(), loop.options);
+  assert.equal(looped.kind, "unavailable");
+  assert.ok(loop.calls.length <= 8);
+});
+
+test("a short 429 with a wait hint is waited out and the same model asked again, once", async () => {
+  const waits: number[] = [];
+  let first = true;
+  const { options, calls } = scripted((call) => {
+    if (first && call.agent === "scout") {
+      first = false;
+      throw Object.assign(new Error("429 Rate limit reached for model. Please try again in 6.5s."), { status: 429 });
+    }
+    return forward(call, 0);
+  });
+  const result = await prepareRepair(finding(), { ...options, sleep: async (ms) => void waits.push(ms) });
+  assert.equal(result.kind, "work_order");
+  assert.deepEqual(waits, [6500]);
+  assert.equal(result.trace.agents[0]!.model, "groq:openai/gpt-oss-20b", "the same model answered after the wait");
+  assert.equal(calls.filter((c) => c.agent === "scout" && c.model === "groq:openai/gpt-oss-20b").length, 2);
+  assert.equal(result.trace.agents[0]!.failedRequests, 1);
+
+  // Retry-After as a header and as a field is read too.
+  const { waitHint } = await import("../src/agents/models.ts");
+  assert.equal(waitHint(Object.assign(new Error("429"), { headers: { "retry-after": "3" } })), 3000);
+  assert.equal(waitHint(Object.assign(new Error("429"), { retryAfterMs: 1200 })), 1200);
+  assert.equal(waitHint(new Error("Please try again in 1m2.5s")), 62_500);
+  assert.equal(waitHint(new Error("try again in 350ms")), 350);
+  assert.equal(waitHint(new Error("429 too many")), undefined);
+});
+
+test("a second 429 on the same model moves on; a long or too-late wait is not waited at all", async () => {
+  const waits: number[] = [];
+  const limited = (text: string) => Object.assign(new Error(`429 ${text}`), { status: 429 });
+  const twice = scripted((call) => {
+    if (call.model === "groq:openai/gpt-oss-20b") throw limited("Please try again in 2s.");
+    return forward(call, 0);
+  });
+  const a = await prepareRepair(finding(), { ...twice.options, sleep: async (ms) => void waits.push(ms) });
+  assert.equal(a.kind, "work_order");
+  assert.deepEqual(waits, [2000], "one wait for the 20b model, then on to the next");
+  assert.equal(twice.calls.filter((c) => c.model === "groq:openai/gpt-oss-20b").length, 2);
+  assert.equal(a.trace.agents[0]!.model, "groq:openai/gpt-oss-120b");
+
+  waits.length = 0;
+  const long = scripted((call) => {
+    if (call.model === "groq:openai/gpt-oss-20b") throw limited("Please try again in 45s.");
+    return forward(call, 0);
+  });
+  const b = await prepareRepair(finding(), { ...long.options, sleep: async (ms) => void waits.push(ms) });
+  assert.equal(b.kind, "work_order");
+  assert.equal(waits.length, 0, "45 s is over the 20 s limit");
+  assert.equal(long.calls.filter((c) => c.model === "groq:openai/gpt-oss-20b").length, 1);
+
+  // 15 s fits the 20 s limit but not the 10 s that are left in total.
+  const late = scripted((call) => {
+    if (call.model === "groq:openai/gpt-oss-20b") throw limited("Please try again in 15s.");
+    return forward(call, 0);
+  });
+  const c = await prepareRepair(finding(), { ...late.options, timeoutMs: 10_000, sleep: async (ms) => void waits.push(ms) });
+  assert.equal(c.kind, "work_order");
+  assert.equal(waits.length, 0, "no wait that does not fit in the time left");
+});
+
+test("the wait itself is bounded by the time limit", async () => {
+  const { options } = scripted(() => {
+    throw Object.assign(new Error("429 Please try again in 5s."), { status: 429 });
+  });
+  const started = Date.now();
+  const result = await prepareRepair(finding(), { ...options, timeoutMs: 6000, sleep: (_ms, signal) => new Promise<void>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason))) });
+  assert.equal(result.kind, "unavailable");
+  assert.ok(Date.now() - started < 8000);
 });
 
 test("when every model fails the result is unavailable", async () => {
