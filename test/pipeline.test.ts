@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ConfigError, resolveConfig } from "../src/config.ts";
 import { blockedBefore, decide, type RepairEvidence } from "../src/pipeline/decide.ts";
 import { planRepair, renderRepairPrompt } from "../src/pipeline/plan.ts";
-import { effortMinutes, prioritise } from "../src/pipeline/prioritise.ts";
+import { effortMinutes, prioritise, pullRequestsByIssue } from "../src/pipeline/prioritise.ts";
 import { config, issue, PROJECT } from "./helpers/issues.ts";
 
 // ------------------------------------------------------------------------------- Prioritise
@@ -68,6 +68,36 @@ test("out-of-bounds issues are deferred with a reason, never silently dropped", 
   assert.match(reasons["in-tests"]!, /test code/);
   assert.match(reasons["whole-file"]!, /whole file/);
   assert.match(reasons["excluded"]!, /excluded/);
+});
+
+const prBody = (key: string) => `Automated repair of SonarQube issue [\`${key}\`](https://sonar.example/issues?open=${key}) by O.R.A.C.L.E, run \`r1\`.\n\nmore text`;
+
+test("an open pull request belongs to the issue whose full key its body names, on an oracle/ branch only", () => {
+  const byIssue = pullRequestsByIssue([
+    { number: 9, url: "https://github.com/o/r/pull/9", headRefName: "oracle/run-1/ISSUE-A-a1", body: prBody("ISSUE-A") },
+    { number: 10, url: "https://github.com/o/r/pull/10", headRefName: "oracle/run-2/ISSUE-A-a1", body: prBody("ISSUE-A") },
+    { number: 11, url: "https://github.com/o/r/pull/11", headRefName: "oracle/run-1/ISSUE-AB-a1", body: prBody("ISSUE-AB") },
+    { number: 12, url: "https://github.com/o/r/pull/12", headRefName: "feature/mine", body: prBody("ISSUE-C") },
+    { number: 13, url: "https://github.com/o/r/pull/13", headRefName: "oracle/run-1/x", body: "Fixes ISSUE-D and ISSUE-A-extra, no key in the usual place" }
+  ]);
+  assert.deepEqual([...byIssue.keys()].sort(), ["ISSUE-A", "ISSUE-AB"], "a key that is part of another one, or a branch of somebody else, never matches");
+  assert.deepEqual(byIssue.get("ISSUE-A")!.map((pr) => pr.number), [9, 10], "several pull requests can belong to one issue");
+  assert.deepEqual(byIssue.get("ISSUE-AB")!.map((pr) => pr.number), [11]);
+});
+
+test("an issue with an open pull request is not ranked: it is deferred with the pull request named", () => {
+  const issues = [issue({ key: "ISSUE-A" }), issue({ key: "ISSUE-B" }), issue({ key: "ISSUE-C" })];
+  const open = new Map([["ISSUE-A", [{ number: 9, url: "https://github.com/o/r/pull/9" }, { number: 12, url: "https://github.com/o/r/pull/12" }]]]);
+  const { ranked, deferred } = prioritise(issues, config(), undefined, new Date(), open);
+  assert.deepEqual(ranked.map((r) => r.issue.key).sort(), ["ISSUE-B", "ISSUE-C"]);
+  assert.equal(deferred.length, 1);
+  assert.equal(deferred[0]!.issue.key, "ISSUE-A");
+  assert.equal(deferred[0]!.reason, "it already has an open pull request: #9 (https://github.com/o/r/pull/9), #12 (https://github.com/o/r/pull/12)");
+  assert.deepEqual(deferred[0]!.pullRequests?.map((pr) => pr.number), [9, 12]);
+  assert.equal(prioritise(issues, config(), undefined).ranked.length, 3, "without open pull requests nothing changes");
+  // An issue outside the configured scope stays silent, pull request or not.
+  const quiet = prioritise([issue({ key: "LOW", impacts: [{ softwareQuality: "MAINTAINABILITY", severity: "INFO" }] })], config({ selection: { minSeverity: "MEDIUM" } }), undefined, new Date(), new Map([["LOW", [{ number: 1, url: "u" }]]]));
+  assert.equal(quiet.ranked.length + quiet.deferred.length, 0);
 });
 
 test("issues below the severity floor or outside the chosen qualities are not candidates", () => {

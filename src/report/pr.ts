@@ -25,6 +25,8 @@ export function renderPrBody(input: {
   const { run, baseline, item, task, attempt, tier, tirion, evidence, decision } = input;
   const host = input.sonarHost.replace(/\/+$/, "");
   const lines: string[] = [];
+  // The wording of this first line is read back by `pullRequestsByIssue` (pipeline/prioritise.ts) to tell which
+  // issue an open pull request belongs to; change one only together with the other.
   lines.push(`Automated repair of SonarQube issue [\`${item.issueKey}\`](${item.issueUrl}) by O.R.A.C.L.E, run \`${run.runId}\`.`, "");
   lines.push("> ✅ **Independently verified before this pull request was opened**: SonarQube no longer reports the issue, no new issues, no newly failing tests, and the diff stays within its planned bounds. The repair agent did not judge its own work. A person makes the merge decision.", "");
   lines.push("## The issue", "");

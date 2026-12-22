@@ -20,6 +20,26 @@ export async function findPullRequest(repo: string, headBranch: string): Promise
   return list[0];
 }
 
+/** An open pull request, as far as the repair queue needs to know it. */
+export interface OpenPullRequest {
+  number: number;
+  url: string;
+  headRefName: string;
+  body: string;
+}
+
+/** How many open pull requests are read. A repository with more than this has more than one night's work waiting. */
+const OPEN_PR_LIMIT = 500;
+
+/** The open pull requests of the repo (closed and merged ones are not listed). Throws when GitHub cannot be asked. */
+export async function listOpenPullRequests(repo: string): Promise<OpenPullRequest[]> {
+  // Bodies are long; the default capture would cut the JSON off and make it unreadable.
+  const result = await runChecked("gh", ["pr", "list", "--repo", repo, "--state", "open", "--json", "number,url,headRefName,body", "--limit", String(OPEN_PR_LIMIT)], { timeoutMs: 120_000, maxCapture: 100_000_000 });
+  const list = JSON.parse(result.stdout || "[]") as Partial<OpenPullRequest>[];
+  if (!Array.isArray(list)) throw new Error("gh pr list did not answer with a list");
+  return list.map((pr) => ({ number: Number(pr.number), url: String(pr.url ?? ""), headRefName: String(pr.headRefName ?? ""), body: String(pr.body ?? "") }));
+}
+
 export async function openPullRequest(options: {
   repo: string;
   head: string;

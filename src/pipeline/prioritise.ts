@@ -4,9 +4,12 @@
 // factor, so anyone can see why an issue was picked or deferred. Issues that are out of bounds
 // (too many files, too much estimated effort, excluded rules, issues in test code) are not ranked
 // at all: they are deferred with a reason and appear under "Unresolved work" in the morning report.
+// An issue that already has an open pull request of ours is left out the same way: it is waiting for a
+// person, not for another repair.
 
 import type { OracleConfig } from "../config.ts";
 import { severityRank } from "../config.ts";
+import type { OpenPullRequest } from "../github.ts";
 import { componentPath, type SonarIssue } from "../sonar/client.ts";
 import { matchesAny } from "../util/glob.ts";
 
@@ -41,6 +44,32 @@ export interface DeferredIssue {
   issue: SonarIssue;
   file: string;
   reason: string;
+  /** Set when the issue was left alone because these pull requests are already open for it. */
+  pullRequests?: PullRequestMention[];
+}
+
+export interface PullRequestMention {
+  number: number;
+  url: string;
+}
+
+/**
+ * The open pull requests that belong to an issue, by issue key. `renderPrBody` writes the sentence this
+ * reads ("Automated repair of SonarQube issue [`<key>`]"): a pull request belongs to the issue whose
+ * full key stands there. Only pull requests from O.R.A.C.L.E's own `oracle/` branches count, so nobody
+ * else's text can take an issue out of the queue, and a key that is merely part of another one never matches.
+ */
+export function pullRequestsByIssue(openPullRequests: readonly Pick<OpenPullRequest, "number" | "url" | "headRefName" | "body">[]): Map<string, PullRequestMention[]> {
+  const byIssue = new Map<string, PullRequestMention[]>();
+  for (const pr of openPullRequests) {
+    if (!pr.headRefName.startsWith("oracle/")) continue;
+    for (const [, key] of pr.body.matchAll(/Automated repair of SonarQube issue \[`([^`\r\n]+)`\]/g)) {
+      const list = byIssue.get(key!) ?? [];
+      if (!list.some((known) => known.number === pr.number)) list.push({ number: pr.number, url: pr.url });
+      byIssue.set(key!, list);
+    }
+  }
+  return byIssue;
 }
 
 const SEVERITY_WEIGHT: Record<string, number> = { INFO: 1, LOW: 2, MEDIUM: 3, HIGH: 4, BLOCKER: 5 };
@@ -68,7 +97,9 @@ export function prioritise(
   issues: readonly SonarIssue[],
   config: Pick<OracleConfig, "selection" | "tests" | "sonar">,
   coverage: ReadonlyMap<string, FileCoverage> | undefined,
-  now: Date = new Date()
+  now: Date = new Date(),
+  /** Issues that already have an open pull request (see `pullRequestsByIssue`): not ranked, deferred. */
+  withPullRequest: ReadonlyMap<string, readonly PullRequestMention[]> = new Map()
 ): { ranked: RankedIssue[]; deferred: DeferredIssue[] } {
   const sel = config.selection;
   const ranked: RankedIssue[] = [];
@@ -87,6 +118,12 @@ export function prioritise(
     if (impacts.length === 0) continue; // outside the configured software qualities
     const worst = impacts.reduce((a, b) => (severityRank(b.severity) > severityRank(a.severity) ? b : a));
     if (severityRank(worst.severity) < minRank) continue; // below the configured severity floor
+    // Repairing it again would only repeat a pull request that is still waiting for a person.
+    const open = withPullRequest.get(issue.key);
+    if (open?.length) {
+      deferred.push({ issue, file, reason: `it already has an open pull request: ${open.map((pr) => `#${pr.number} (${pr.url})`).join(", ")}`, pullRequests: open.map((pr) => ({ ...pr })) });
+      continue;
+    }
     if (!issue.textRange) {
       defer("the issue is on the whole file (no line range), too broad for a bounded repair");
       continue;

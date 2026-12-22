@@ -47,6 +47,8 @@ export interface Ports {
     review(input: ReviewInput): Promise<ReviewResult>;
   };
   github: {
+    /** The open pull requests of the PR repo. Throws when GitHub cannot be asked; the run then goes on without the answer. */
+    listOpenPullRequests: typeof github.listOpenPullRequests;
     openPullRequest: typeof github.openPullRequest;
     markReady: typeof github.markReady;
     closePullRequest: typeof github.closePullRequest;
@@ -141,6 +143,7 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
       }
     },
     github: {
+      listOpenPullRequests: github.listOpenPullRequests,
       openPullRequest: github.openPullRequest,
       markReady: github.markReady,
       closePullRequest: github.closePullRequest,

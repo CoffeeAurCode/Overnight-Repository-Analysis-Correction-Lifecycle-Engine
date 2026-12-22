@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { teamUnavailable } from "../../src/agents/index.ts";
 import { resolveConfig, type OracleConfig } from "../../src/config.ts";
 import * as git from "../../src/git.ts";
-import type { PullRequestRef } from "../../src/github.ts";
+import type { OpenPullRequest, PullRequestRef } from "../../src/github.ts";
 import type { TirionRunSummary } from "../../src/repair/tirion.ts";
 import type { Ports } from "../../src/run/ports.ts";
 import type { SonarIssue } from "../../src/sonar/client.ts";
@@ -88,7 +88,7 @@ export function worldConfig(dir: string, repo: string, over: { resyncMinutes?: n
 
 export interface World {
   ports: Ports;
-  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour; resume: boolean }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[]; team: { prepare: string[]; review: string[] } };
+  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour; resume: boolean }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[]; team: { prepare: string[]; review: string[] }; openPrs: OpenPullRequest[]; openPrListings: number; openPrError?: string };
   clock: { now: Date };
   /** Runs `fn` once the virtual clock passes `at`. */
   at(at: string, fn: () => void): void;
@@ -99,7 +99,7 @@ export interface World {
 /** `script` maps issue key -> behaviours, used one per Tirion call (the last one repeats). */
 export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-12-20T22:00:00.000Z", flakyBaselineTest = false): World {
   const clock = { now: new Date(startAt) };
-  const calls: World["calls"] = { tirion: [], scans: [], prs: [], pushes: [], projects: [], team: { prepare: [], review: [] } };
+  const calls: World["calls"] = { tirion: [], scans: [], prs: [], pushes: [], projects: [], team: { prepare: [], review: [] }, openPrs: [], openPrListings: 0 };
   const testRuns: World["testRuns"] = [];
   const scheduled: { at: number; fn: () => void; done: boolean }[] = [];
   const lastScan = new Map<string, string>(); // project key -> analysed directory
@@ -244,6 +244,12 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
       }
     },
     github: {
+      // By default nothing is open yet, so existing tests keep their meaning; a test that wants open pull requests sets `calls.openPrs`.
+      async listOpenPullRequests() {
+        calls.openPrListings += 1;
+        if (calls.openPrError) throw new Error(calls.openPrError);
+        return [...calls.openPrs];
+      },
       async openPullRequest(options) {
         const existing = calls.prs.find((p) => p.head === options.head);
         if (existing) return existing;

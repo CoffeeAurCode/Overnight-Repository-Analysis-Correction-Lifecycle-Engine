@@ -43,7 +43,8 @@ import type { Ledger } from "../evidence/ledger.ts";
 import { agentProgress, type ActiveStep } from "./progress.ts";
 import { blockedBefore, decide, type Decision, type RepairEvidence, type SonarEvidence, type TestEvidence } from "../pipeline/decide.ts";
 import { planRepair, renderRepairPrompt, REPAIR_OUTPUT_SCHEMA, type PreviousAttempt, type RepairTask } from "../pipeline/plan.ts";
-import { prioritise, type FileCoverage } from "../pipeline/prioritise.ts";
+import type { OpenPullRequest } from "../github.ts";
+import { prioritise, pullRequestsByIssue, type FileCoverage } from "../pipeline/prioritise.ts";
 import { chooseTier, nextRepairNotBefore, pacingSeconds, recordTierOutcome } from "../repair/providers.ts";
 import type { TirionRunSummary } from "../repair/tirion.ts";
 import { componentPath, ruleGuidance, type SonarIssue, type SonarRule } from "../sonar/client.ts";
@@ -179,7 +180,12 @@ export interface Baseline {
   verify: { analysisId?: string; issues: SonarIssue[] };
   issues: SonarIssue[];
   rules: { key: string; name: string }[];
-  prioritised: { ranked: RankedSummary[]; deferred: { key: string; reason: string }[] };
+  prioritised: {
+    ranked: RankedSummary[];
+    deferred: { key: string; reason: string; /** The open pull requests that kept it out of the queue. */ pullRequests?: { number: number; url: string }[] }[];
+    /** Whether the open pull requests could be read. Absent in journals from before the check existed. */
+    pullRequestCheck?: { checked: true; open: number } | { checked: false; error: string };
+  };
 }
 
 interface RankedSummary {
@@ -385,14 +391,25 @@ export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTask
     {
       stepId: "prioritise",
       stepKind: "activity",
-      handler: (ctx) => {
+      handler: async (ctx) => {
         const issues = prior<{ issues: SonarIssue[] }>(ctx, "issues")!.issues;
         const tests = prior<BaselineTests>(ctx, "baseline-tests")!;
         const coverage = tests.coverage ? new Map<string, FileCoverage>(tests.coverage.map(([f, r]) => [f, { lineRate: r }])) : undefined;
-        const { ranked, deferred } = prioritise(issues, config, coverage, ports.now());
+        // Asked inside this step, so a resumed run replays the answer instead of asking again; a re-sync pins a
+        // new baseline and so asks again. An answer GitHub cannot give must not stop the run: it goes on as before.
+        let openPullRequests: OpenPullRequest[] = [];
+        let pullRequestCheck: Baseline["prioritised"]["pullRequestCheck"];
+        try {
+          openPullRequests = await ports.github.listOpenPullRequests(prRepoOf(config));
+          pullRequestCheck = { checked: true, open: openPullRequests.length };
+        } catch (error) {
+          pullRequestCheck = { checked: false, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+        }
+        const { ranked, deferred } = prioritise(issues, config, coverage, ports.now(), pullRequestsByIssue(openPullRequests));
         return ok({
           ranked: ranked.map((r) => ({ key: r.issue.key, score: r.score, factors: r.factors, notes: r.notes, scopeFiles: r.scopeFiles, severity: r.worstSeverity, qualities: r.qualities })),
-          deferred: deferred.map((d) => ({ key: d.issue.key, reason: d.reason }))
+          deferred: deferred.map((d) => ({ key: d.issue.key, reason: d.reason, ...(d.pullRequests ? { pullRequests: d.pullRequests } : {}) })),
+          pullRequestCheck
         });
       }
     }
@@ -542,7 +559,9 @@ export function mergeQueue(run: RunContext, b: Baseline): void {
 
   // 3. Everything else is deferred, with its reason.
   const beyond = candidates.slice(slots).map((r) => ({ key: r.key, reason: `ranked below the run's repair budget of ${config.run.maxRepairs}` }));
-  state.deferred = [...b.prioritised.deferred, ...beyond]
+  // (An issue this run already handled keeps its record, even if a pull request, perhaps its own, is open for it.)
+  const everyDeferred: Baseline["prioritised"]["deferred"] = [...b.prioritised.deferred, ...beyond];
+  state.deferred = everyDeferred
     .filter((d) => !state.issues[d.key])
     .map((d) => {
       const issue = byKey.get(d.key)!;
@@ -553,9 +572,14 @@ export function mergeQueue(run: RunContext, b: Baseline): void {
         ...(issue.line !== undefined ? { line: issue.line } : {}),
         message: issue.message,
         reason: d.reason,
-        issueUrl: ports.sonar.issueUrl(project, issue.key)
+        issueUrl: ports.sonar.issueUrl(project, issue.key),
+        ...(d.pullRequests?.length ? { pullRequests: d.pullRequests } : {})
       };
     });
+  const check = b.prioritised.pullRequestCheck;
+  if (check && !check.checked) {
+    run.ledger.append("queue.pull_requests_unchecked", { epoch: b.epoch, note: "the open pull requests could not be read, so no issue was skipped for having one", error: check.error });
+  }
 
   const added = take.map((r) => r.key).filter((key) => !previousQueue.has(key));
   run.ledger.append("queue.ranked", {
@@ -567,6 +591,9 @@ export function mergeQueue(run: RunContext, b: Baseline): void {
     added,
     dropped,
     deferred: state.deferred.length,
+    awaitingPullRequest: state.deferred.filter((d) => d.pullRequests?.length).length,
+    openPullRequests: check ? (check.checked ? check.open : null) : null,
+    pullRequestCheck: check ? (check.checked ? "read" : "not possible") : "not made",
     budget: config.run.maxRepairs,
     formula: "score = impact × verifiability ÷ risk (impact ×newCodeBoost for new code)"
   });

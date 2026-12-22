@@ -125,6 +125,8 @@ export interface DeferredRecord {
   message: string;
   reason: string;
   issueUrl: string;
+  /** Set when the issue was left alone because it already has these open pull requests. */
+  pullRequests?: { number: number; url: string }[];
 }
 
 export interface RunState {

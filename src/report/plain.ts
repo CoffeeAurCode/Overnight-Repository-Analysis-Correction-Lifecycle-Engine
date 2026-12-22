@@ -39,6 +39,7 @@ export function kindOf(item: Pick<IssueRecord, "rule" | "qualities">): Kind {
 
 /** Why an issue was left alone, as a heading and a sentence. Unknown reasons are shown as they are. */
 export function laterReason(reason: string): { title: string; about: string } {
+  if (reason.includes("already has an open pull request")) return { title: "Already has a pull request", about: "A pull request for each of these is still open, so I left them alone. Merge or close it, and I’ll look again next time." };
   const budget = /repair budget of (\d+)/.exec(reason);
   if (budget) return { title: `The limit was ${budget[1]} ${budget[1] === "1" ? "fix" : "fixes"}`, about: "I ran out of slots before I got to these. Run me again to work through more." };
   if (reason.includes("test code")) return { title: "The problem is in test code", about: "I’m not allowed to edit tests, or I could “fix” a bug by changing the test that catches it." };

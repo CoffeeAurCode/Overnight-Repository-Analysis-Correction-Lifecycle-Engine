@@ -1,7 +1,7 @@
 // Stage 07 · Report. The morning handover: an honest account of the run in three sections:
 //   1. Verified fixes: a PR is open and every acceptance criterion passed.
 //   2. Failed or rejected repairs: the reason and the check that failed.
-//   3. Unresolved work: needs a person, not reached, or deferred as out of bounds.
+//   3. Unresolved work: needs a person, not reached, deferred as out of bounds, or already has an open pull request.
 // Every entry links to its evidence, and the report ends with the evidence log's integrity check.
 // This file holds the shared model and report.md; page.ts draws the same data as report.html.
 
@@ -83,7 +83,10 @@ export function renderMarkdown(input: ReportInput): string {
   L.push(`| ❌ Failed or rejected repairs | **${m.failed.length}** |`);
   L.push(`| ⚠️ Needs human review | **${m.escalated.length}** |`);
   L.push(`| ⏳ Not reached | **${m.notReached.length}** |`);
-  L.push(`| ⏭️ Deferred as out of bounds | **${state.deferred.length}** |`);
+  const waiting = state.deferred.filter((d) => d.pullRequests?.length);
+  const outOfBounds = state.deferred.filter((d) => !d.pullRequests?.length);
+  L.push(`| ⏭️ Deferred as out of bounds | **${outOfBounds.length}** |`);
+  L.push(`| 🔁 Already has an open pull request | **${waiting.length}** |`);
   for (const b of state.baselines ?? []) {
     L.push(`| Baseline ${b.epoch} | \`${b.sha.slice(0, 12)}\` "${b.subject}" · pinned ${b.pinnedAt} · ${b.openIssues} open issues${b.epoch !== "baseline-1" ? ` (${b.newIssues} new)` : ""} · analysis \`${b.analysisId ?? "?"}\` |`);
     const t = b.tests;
@@ -136,10 +139,16 @@ export function renderMarkdown(input: ReportInput): string {
   if (m.notReached.length === 0) L.push("_None._", "");
   for (const item of m.notReached) L.push(`- **${item.rule}** in \`${item.file}${item.line ? `:${item.line}` : ""}\` (score ${item.score}): ${item.finalReasons.join("; ") || "not started"} · [issue](${item.issueUrl})`);
   L.push("", "### Deferred as out of bounds", "");
-  if (state.deferred.length === 0) L.push("_None._", "");
+  if (outOfBounds.length === 0) L.push("_None._", "");
   else {
     L.push("| Rule | Where | Why deferred |", "|---|---|---|");
-    for (const d of state.deferred) L.push(`| \`${d.rule}\` | [\`${d.file}${d.line ? `:${d.line}` : ""}\`](${d.issueUrl}) | ${d.reason} |`);
+    for (const d of outOfBounds) L.push(`| \`${d.rule}\` | [\`${d.file}${d.line ? `:${d.line}` : ""}\`](${d.issueUrl}) | ${d.reason} |`);
+  }
+  L.push("", "### Already has a pull request", "", "These were not repaired again: a pull request for them is still open, waiting for a person.", "");
+  if (waiting.length === 0) L.push("_None._", "");
+  else {
+    L.push("| Rule | Where | Open pull request |", "|---|---|---|");
+    for (const d of waiting) L.push(`| \`${d.rule}\` | [\`${d.file}${d.line ? `:${d.line}` : ""}\`](${d.issueUrl}) | ${d.pullRequests!.map((pr) => `[#${pr.number}](${pr.url})`).join(", ")} |`);
   }
   L.push("");
 

@@ -101,6 +101,63 @@ test("a bug pushed during the run is picked up by the next re-sync, ranked as ne
   assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
 });
 
+const prBodyFor = (key: string) => `Automated repair of SonarQube issue [\`${key}\`](https://sonar.example/project/issues?id=${PROJECT}&open=${key}) by O.R.A.C.L.E, run \`earlier\`.`;
+
+test("an issue that already has an open pull request is not repaired again, and the reports say why", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-openpr-"));
+  const repo = createRepo(dir);
+  const config = worldConfig(dir, repo);
+  const world = makeWorld({});
+  world.calls.openPrs.push(
+    { number: 41, url: "https://github.com/owner/world/pull/41", headRefName: "oracle/earlier/ISSUE-B-a1", body: prBodyFor("ISSUE-B") },
+    // Not ours (another branch), so it does not count: ISSUE-C is repaired.
+    { number: 42, url: "https://github.com/owner/world/pull/42", headRefName: "someone/else", body: prBodyFor("ISSUE-C") }
+  );
+  const { runDir, state, reportPath } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
+
+  assert.deepEqual(Object.keys(state.issues).sort(), ["ISSUE-A", "ISSUE-C"], "the issue with an open pull request took no repair slot");
+  assert.equal(world.calls.tirion.some((t) => t.issue === "ISSUE-B"), false, "no repair was made for it");
+  assert.deepEqual(world.calls.prs.map((p) => p.head.includes("ISSUE-B")), [false, false], "and no second pull request was opened");
+  assert.equal(world.calls.openPrListings, 1, "GitHub is asked once for the baseline");
+  const waiting = state.deferred.find((d) => d.issueKey === "ISSUE-B")!;
+  assert.equal(waiting.reason, "it already has an open pull request: #41 (https://github.com/owner/world/pull/41)");
+  assert.deepEqual(waiting.pullRequests, [{ number: 41, url: "https://github.com/owner/world/pull/41" }]);
+  assert.deepEqual(state.deferred.map((d) => d.issueKey).sort(), ["ISSUE-B", "ISSUE-D"]);
+
+  const ranked = events(runDir).filter((x) => x.type === "queue.ranked");
+  assert.equal(ranked[0]!.data.awaitingPullRequest, 1);
+  assert.equal(ranked[0]!.data.openPullRequests, 2);
+  assert.equal(ranked[0]!.data.pullRequestCheck, "read");
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+
+  const md = readFileSync(reportPath, "utf8");
+  const section = md.slice(md.indexOf("### Already has a pull request"), md.indexOf("## Model usage"));
+  assert.match(section, /\[#41\]\(https:\/\/github.com\/owner\/world\/pull\/41\)/);
+  assert.doesNotMatch(md.slice(md.indexOf("### Deferred as out of bounds"), md.indexOf("### Already has a pull request")), /ISSUE-B|service\.py:7/, "it is not listed as out of bounds");
+  assert.match(md, /Already has an open pull request \| \*\*1\*\*/);
+  const html = readFileSync(join(runDir, "report.html"), "utf8");
+  assert.match(html, /Already has a pull request/);
+  assert.match(html, /pull request #41/);
+});
+
+test("when GitHub cannot be asked for open pull requests the run goes on and the log says so", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-openpr-down-"));
+  const repo = createRepo(dir);
+  const config = worldConfig(dir, repo);
+  const world = makeWorld({});
+  world.calls.openPrError = "gh pr list failed (exit 1): not logged in";
+  const { runDir, state } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
+
+  assert.deepEqual(Object.values(state.issues).map((i) => i.status), ["verified", "verified", "verified"], "every issue was repaired as before");
+  assert.equal(state.deferred.some((d) => d.pullRequests), false);
+  const log = events(runDir);
+  const unchecked = log.find((x) => x.type === "queue.pull_requests_unchecked");
+  assert.ok(unchecked, "the evidence log says the check was not possible");
+  assert.match(String(unchecked.data.error), /not logged in/);
+  assert.equal(log.find((x) => x.type === "queue.ranked")!.data.pullRequestCheck, "not possible");
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+});
+
 test("the HTML report is self-contained, escapes repo text, and adapts to a night without fixes", async () => {
   const { renderHtml } = await import("../src/report/page.ts");
   const attempt = { n: 1, counted: true, startedAt: "", branch: "", evidenceDir: "", epochId: "", baselineEpoch: "", baselineSha: "", decision: { verdict: "accept", failed: [], unchecked: [], reasons: [] }, pr: { number: 7, url: "https://github.com/me/shop/pull/7", createdAt: "", finalState: "ready" } };

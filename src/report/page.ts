@@ -98,7 +98,7 @@ export function renderHtml(input: ReportInput): string {
   };
   const stories = (items: IssueRecord[]) => `<ul class="stories">${items.map(story).join("")}</ul>`;
 
-  const later = new Map<string, { about: string; items: { file: string; line?: number; rule: string; issueUrl: string }[] }>();
+  const later = new Map<string, { about: string; items: { file: string; line?: number; rule: string; issueUrl: string; pullRequests?: { number: number; url: string }[] }[] }>();
   for (const d of state.deferred) {
     const r = laterReason(d.reason);
     const key = r.title === "Outside my limits" ? `${r.title}\n${r.about}` : r.title;
@@ -110,7 +110,7 @@ export function renderHtml(input: ReportInput): string {
   const leftCount = state.deferred.length + m.notReached.length;
   const left = [...later.entries()]
     .sort((a, b) => b[1].items.length - a[1].items.length)
-    .map(([title, g]) => `<details><summary><b>${g.items.length}</b><span><strong>${esc(title.split("\n")[0])}</strong>${esc(g.about)}</span></summary><ul>${g.items.map((x) => `<li>${link(x.issueUrl, place(x))} <span>${esc(x.rule)}</span></li>`).join("")}</ul></details>`)
+    .map(([title, g]) => `<details><summary><b>${g.items.length}</b><span><strong>${esc(title.split("\n")[0])}</strong>${esc(g.about)}</span></summary><ul>${g.items.map((x) => `<li>${link(x.issueUrl, place(x))} <span>${esc(x.rule)}${x.pullRequests?.length ? `, ${x.pullRequests.map((pr) => link(pr.url, `pull request #${pr.number}`)).join(", ")}` : ""}</span></li>`).join("")}</ul></details>`)
     .join("");
 
   const pauses = (state.pauses ?? []).filter((p) => p.resumedAt);
