@@ -67,7 +67,11 @@ export function mugFrame(mood: Mood, frame: number): string[] {
     row(23 + o, 15, 18, "cream");
   }
 
-  const pupil: Partial<Record<Mood, [number, number]>> = { think: [1, 12], code: [1, 14], oops: [1, 13], scan: [frame % 24 < 12 ? 1 : 0, 13] };
+  // Where the magnifying glass is: it slides from one eye to the other and back.
+  const swing = frame % 32;
+  const lens = 9 + Math.round((7 * (swing < 16 ? swing : 32 - swing)) / 16);
+  const reading = Math.floor(frame / 4) % 3 === 1 ? 1 : 0;
+  const pupil: Partial<Record<Mood, [number, number]>> = { scout: [lens > 12 ? 1 : 0, 13], plan: [Math.floor(frame / 6) % 2, 14], write: [reading, 14], review: [reading, 14], think: [1, 12], code: [1, 14], oops: [1, 13], scan: [frame % 24 < 12 ? 1 : 0, 13] };
   for (const x of [8, 15]) {
     if (mood === "happy") {
       dot(x, 13 + o, "cream");
@@ -105,7 +109,82 @@ export function mugFrame(mood: Mood, frame: number): string[] {
     row(21 + o - tap, 3, 4, "cream");
     row(20 + o + tap, 21, 22, "cream");
     code(19 + o, "red");
+      // Little bits of code fly off while it types.
+    for (let i = 0; i < 3; i++) {
+      const up = (frame + i * 7) % 21;
+      if (up < 16) dot(27 + (i % 2) + (Math.floor(up / 4) % 2), 19 - up, i === 1 ? "coffee" : "red");
+    }
+  } else if (mood === "plan") {
+    // A board where the plan appears box by box: do this, then this, then this.
+    row(18 + o, 2, 23, "cream");
+    for (let y = 19; y <= 24; y++) {
+      dot(2, y + o, "cream");
+      row(y + o, 3, 22, "bg");
+      dot(23, y + o, "cream");
+    }
+    row(25 + o, 2, 23, "cream");
+    const at = Math.floor(frame / 3) % 10;
+    for (const [i, x] of [4, 11, 18].entries()) {
+      if (at >= i * 2) for (let y = 20; y <= 23; y++) row(y + o, x, x + 3, y === 20 || y === 23 ? "red" : at > i * 2 ? "coffee" : "red");
+      if (i < 2 && at > i * 2) row(22 + o, x + 4, x + 6, "cream");
+    }
+    // Thinking dots.
+    for (let i = 0; i <= Math.floor(frame / 4) % 4; i++) if (i < 3) row(6 - i, 23 + i * 2, 24 + i * 2, "cream");
+  } else if (mood === "write") {
+    // A sheet of paper, a pencil, and lines that get longer.
+    for (let y = 18; y <= 25; y++) row(y + o, 4, 21, "cream");
+    const n = frame % 48;
+    const lengths = [14, 11, 13];
+    let left = n;
+    let tip: [number, number] = [6, 19];
+    for (const [i, len] of lengths.entries()) {
+      const part = Math.max(0, Math.min(len, left));
+      if (part > 0) row(19 + i * 2 + o, 6, 5 + part, "muted");
+      if (left > 0) tip = [6 + part, 19 + i * 2];
+      left -= len;
+    }
+    for (let i = 0; i < 6; i++) for (const w of [0, 1]) dot(tip[0] + i + w, tip[1] + o - i - (frame % 2), i === 0 ? "body" : i === 5 ? "cream" : "red");
+  } else if (mood === "review") {
+    // Round glasses, and a list that gets ticked off.
+    for (const x of [8, 15]) {
+      row(11 + o, x - 1, x + 3, "amber");
+      row(16 + o, x - 1, x + 3, "amber");
+      for (let y = 12; y <= 15; y++) (dot(x - 2, y + o, "amber"), dot(x + 4, y + o, "amber"));
+    }
+    for (let y = 18; y <= 25; y++) row(y + o, 4, 21, "cream");
+    row(17 + o, 10, 15, "coffee");
+    const seen = Math.floor(frame / 7) % 5;
+    for (const i of [0, 1, 2]) {
+      const y = 19 + i * 2 + o;
+      row(y, 11, 19 - (i % 2) * 2, "muted");
+      if (seen > i) for (const [dx, dy] of [[0, 0], [1, 1], [2, 0], [3, -1]] as const) dot(6 + dx, y + dy, "green");
+      else row(y, 6, 7, "dim");
+    }
   } else code(17 + o, "cream");
+
+  if (mood === "scout") {
+    // The magnifying glass, with one very big eye in it.
+    const cy = 14 + o;
+    for (let y = -4; y <= 4; y++) for (let x = -4; x <= 4; x++) {
+      const d = Math.hypot(x, y);
+      if (d < 3.4) dot(lens + x, cy + y, "cream");
+      else if (d < 4.4) dot(lens + x, cy + y, "coffee");
+    }
+    for (const a of [0, 1, 2]) for (const b of [-1, 0, 1]) dot(lens - 1 + a, cy + b, "bg");
+    dot(lens - 1, cy - 1, "cream");
+    for (let i = 0; i < 5; i++) for (const w of [0, 1]) dot(lens + 3 + i + w, cy + 4 + i, "coffee");
+  }
+  if (mood === "test") {
+    // A test tube that bubbles while the tests or the scan run.
+    for (let y = 11; y <= 22; y++) (dot(0, y, "cream"), dot(2, y, "cream"));
+    dot(1, 23, "cream");
+    const top = 15 + (Math.floor(frame / 4) % 2);
+    for (let y = top; y <= 22; y++) dot(1, y, "green");
+    for (let i = 0; i < 3; i++) {
+      const y = 22 - ((frame + i * 6) % 18);
+      dot(1, y, y >= top ? "cream" : "green");
+    }
+  }
 
   if (mood === "happy") {
     for (let i = 0; i < 12; i++) {

@@ -240,7 +240,7 @@ test("every row fits the terminal exactly, at any size", () => {
     assert.equal(screen.length, rows, `${columns}x${rows}`);
     for (const line of screen) assert.equal(width(line), columns, `${columns}x${rows}: ${line.replace(ANSI, "")}`);
   }
-  for (const mood of ["scan", "think", "code", "test", "happy", "oops", "sleep"] as const) {
+  for (const mood of ["scan", "think", "code", "test", "happy", "oops", "sleep", "scout", "plan", "write", "review"] as const) {
     for (let f = 0; f < 60; f++) {
       const mug = mugFrame(mood, f);
       assert.equal(mug.length, MUG_ROWS);

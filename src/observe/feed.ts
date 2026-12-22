@@ -12,7 +12,7 @@ import { agentName } from "../agents/names.ts";
 import type { LedgerEntry } from "../evidence/ledger.ts";
 import { duringText, type AgentProgress, type During } from "../run/progress.ts";
 
-export type Mood = "scan" | "think" | "code" | "test" | "happy" | "oops" | "sleep";
+export type Mood = "scan" | "think" | "code" | "test" | "happy" | "oops" | "sleep" | "scout" | "plan" | "write" | "review";
 export type Tone = "ok" | "bad" | "warn" | "text" | "dim" | "add" | "del" | "run";
 
 export interface FeedLine {
