@@ -3,6 +3,7 @@
 // The plan fixes, before any model runs, what the repair may touch and what has to be true for it
 // to be accepted. Tirion gets the plan as its prompt; the Verifier checks the same plan afterwards.
 
+import type { WorkOrder } from "../agents/answers.ts";
 import type { OracleConfig } from "../config.ts";
 import type { SonarRule } from "../sonar/client.ts";
 import { componentPath, ruleGuidance } from "../sonar/client.ts";
@@ -75,7 +76,7 @@ export interface PreviousAttempt {
 /** The prompt Tirion receives: the issue, the rule's guidance, the code, the bounds and the checks. */
 export function renderRepairPrompt(
   task: RepairTask,
-  context: { rule?: SonarRule; code: { line: number; text: string }[]; testCommand: string[]; previous: PreviousAttempt[]; knownFailing?: string[] }
+  context: { rule?: SonarRule; code: { line: number; text: string }[]; testCommand: string[]; previous: PreviousAttempt[]; knownFailing?: string[]; workOrder?: WorkOrder }
 ): string {
   const lines: string[] = [];
   lines.push(`# Repair task: ${task.rule} in ${task.file}`, "");
@@ -122,6 +123,22 @@ export function renderRepairPrompt(
   lines.push("## Acceptance criteria (checked independently)", "");
   for (const criterion of task.criteria) lines.push(`- ${criterion.text}`);
   lines.push("");
+  // Advice from the planning team. It comes after the bounds and criteria, and says that they win: the
+  // team's text is model output, so it can narrow the work but never widen what is allowed.
+  if (context.workOrder) {
+    const order = context.workOrder;
+    lines.push("## Work order from the planning team", "");
+    lines.push("A team of planning agents prepared this order for the repair. Use it as guidance. The bounds and the acceptance criteria above stay as they are and win on any conflict.", "");
+    lines.push(`Approach: ${order.approach}`, "");
+    lines.push("Steps:");
+    order.steps.forEach((step, index) => lines.push(`${index + 1}. ${step}`));
+    lines.push("", `Files to change: ${order.files.map((f) => `\`${f}\``).join(", ")}`);
+    if (order.watchOutFor.length > 0) {
+      lines.push("", "Watch out for:");
+      for (const trap of order.watchOutFor) lines.push(`- ${trap}`);
+    }
+    lines.push("");
+  }
   if (context.previous.length > 0) {
     lines.push("## Earlier attempts at this issue were rejected", "");
     for (const attempt of context.previous) lines.push(`- Attempt ${attempt.attempt} (${attempt.outcome}): ${attempt.reasons.join("; ")}`);

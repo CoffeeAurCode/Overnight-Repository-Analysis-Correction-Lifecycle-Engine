@@ -68,6 +68,30 @@ test("killed while a finished repair was being checked, the run checks it again 
   assert.deepEqual([resumed.data.takeOver, (resumed.data.alreadyDone as string[]).includes("repair")], [["verify"], true]);
 });
 
+test("killed after the planning team answered, the resumed run replays the work order and asks the team nothing again", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-triage-"));
+  const runDir = await crashAt(dir, "triage", '"type":"tirion.started"');
+  const { ORDER, traceOf } = await import("./helpers/team.ts");
+  const world = makeWorld({}, "2026-12-20T23:00:00.000Z");
+  const asked: string[] = [];
+  world.ports.team.prepare = async (finding) => {
+    asked.push(finding.task.issueKey);
+    return { kind: "work_order", order: ORDER, trace: traceOf(["scout"]) };
+  };
+  const { state } = await startRun({ config: worldConfig(dir, createRepo(dir)), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined, observe: { console: null } });
+  assert.equal(asked.includes("ISSUE-A"), false, "the team is not asked again for the interrupted attempt");
+  assert.deepEqual(asked, ["ISSUE-B", "ISSUE-C"], "only the issues that had not started are triaged");
+  const a = state.issues["ISSUE-A"]!;
+  assert.equal(a.status, "verified");
+  assert.equal(a.attempts.length, 1);
+  assert.deepEqual(a.attempts[0]!.team?.triage?.order, ORDER);
+  assert.match(readFileSync(join(a.attempts[0]!.evidenceDir, "task.md"), "utf8"), /Work order from the planning team/, "the replayed order reached Tirion's prompt");
+  const log = events(runDir);
+  assert.equal(log.filter((e) => e.type === "step.finished" && e.data.step === "triage" && e.data.issue === "ISSUE-A").length, 1);
+  assert.equal(log.filter((e) => e.type === "agent.turn" && e.data.issue === "ISSUE-A" && e.data.step === "triage").length, 3, "the three turns the child's team took are logged once; the resumed run replayed instead of asking");
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+});
+
 test("a crash between pinning a baseline and building its queue loses no work", { timeout: 180_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "oracle-crash-queue-"));
   const runDir = await crashAt(dir, "repair", '"type":"tirion.started"');

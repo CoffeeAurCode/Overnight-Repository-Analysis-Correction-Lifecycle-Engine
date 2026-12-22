@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { teamUnavailable } from "../../src/agents/index.ts";
 import { resolveConfig, type OracleConfig } from "../../src/config.ts";
 import * as git from "../../src/git.ts";
 import type { PullRequestRef } from "../../src/github.ts";
@@ -87,7 +88,7 @@ export function worldConfig(dir: string, repo: string, over: { resyncMinutes?: n
 
 export interface World {
   ports: Ports;
-  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour; resume: boolean }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[] };
+  calls: { tirion: { issue: string; tier: string; behaviour: Behaviour; resume: boolean }[]; scans: string[]; prs: (PullRequestRef & { head: string; draft: boolean })[]; pushes: string[]; projects: string[]; team: { prepare: string[]; review: string[] } };
   clock: { now: Date };
   /** Runs `fn` once the virtual clock passes `at`. */
   at(at: string, fn: () => void): void;
@@ -98,7 +99,7 @@ export interface World {
 /** `script` maps issue key -> behaviours, used one per Tirion call (the last one repeats). */
 export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-12-20T22:00:00.000Z", flakyBaselineTest = false): World {
   const clock = { now: new Date(startAt) };
-  const calls: World["calls"] = { tirion: [], scans: [], prs: [], pushes: [], projects: [] };
+  const calls: World["calls"] = { tirion: [], scans: [], prs: [], pushes: [], projects: [], team: { prepare: [], review: [] } };
   const testRuns: World["testRuns"] = [];
   const scheduled: { at: number; fn: () => void; done: boolean }[] = [];
   const lastScan = new Map<string, string>(); // project key -> analysed directory
@@ -230,6 +231,17 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
         tokens: { input: 90_000, output: 1_200, cachedInput: 60_000 },
         claim: { summary: `I fixed ${issue}.`, fixed: behaviour !== "nochange" }
       };
+    },
+    // By default the team is unavailable, so every run behaves as it did without one; tests that want a team replace this.
+    team: {
+      prepare: async (finding) => {
+        calls.team.prepare.push(finding.task.issueKey);
+        return teamUnavailable("no agent team in this world");
+      },
+      review: async (input) => {
+        calls.team.review.push(input.task.issueKey);
+        return teamUnavailable("no agent team in this world");
+      }
     },
     github: {
       async openPullRequest(options) {

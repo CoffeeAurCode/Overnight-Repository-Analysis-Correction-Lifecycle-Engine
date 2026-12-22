@@ -271,6 +271,11 @@ async function converse<T>(
 
 // ------------------------------------------------------------------------------- Public API
 
+/** The team could not be asked at all (switched off, no key): `unavailable` with an empty trace, like any other failure. */
+export function teamUnavailable(reason: string): { kind: "unavailable"; reason: string; trace: TeamTrace } {
+  return { kind: "unavailable", reason, trace: buildTrace([], [], 0, 0, [], false) };
+}
+
 type Prepared = { kind: "work_order"; order: WorkOrder } | { kind: "needs_person"; reason: string };
 
 /** Scout -> planner -> engineer: a work order for Tirion, or the reason a person should look at it. */

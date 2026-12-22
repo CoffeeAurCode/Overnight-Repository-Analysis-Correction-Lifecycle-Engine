@@ -99,5 +99,15 @@
     "labels": [
       "oracle"
     ]
+  },
+  "agents": {
+    "enabled": true,
+    "models": {
+      "scout": ["groq:openai/gpt-oss-20b", "groq:openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b"],
+      "planner": ["groq:openai/gpt-oss-120b", "groq:openai/gpt-oss-20b", "groq:qwen/qwen3.8-27b"],
+      "engineer": ["groq:openai/gpt-oss-20b", "groq:openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b"],
+      "verifier": ["groq:openai/gpt-oss-120b", "groq:openai/gpt-oss-20b", "groq:qwen/qwen3.8-27b"]
+    },
+    "timeoutMs": 60000
   }
 }

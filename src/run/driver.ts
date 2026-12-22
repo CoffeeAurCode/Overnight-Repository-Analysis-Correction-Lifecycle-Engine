@@ -38,6 +38,31 @@ export interface Check {
   fatal: boolean;
 }
 
+const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
+
+/**
+ * The agent team's one preflight check (never fatal: without the team a run works as before). It lists
+ * Groq's models with the key, which costs no chat request, and gives up after 10 s. The key is sent in a
+ * header and appears in no message.
+ */
+export async function checkAgentTeam(config: OracleConfig, env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): Promise<Check> {
+  const check = (ok: boolean, detail: string): Check => ({ name: "agent team", ok, detail, fatal: false });
+  if (!config.agents.enabled) return check(true, "switched off (agents.enabled is false)");
+  const key = env.GROQ_API_KEY;
+  if (!key) return check(false, "GROQ_API_KEY is not set: the run goes on without the agent team");
+  try {
+    const response = await fetchImpl(GROQ_MODELS_URL, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
+    if (response.status === 401 || response.status === 403) return check(false, `Groq rejected GROQ_API_KEY (HTTP ${response.status}): the run goes on without the agent team`);
+    if (!response.ok) return check(false, `Groq answered HTTP ${response.status} when listing models: the agent team may be unavailable`);
+    const body = (await response.json().catch(() => undefined)) as { data?: unknown } | undefined;
+    const count = Array.isArray(body?.data) ? body.data.length : undefined;
+    return check(true, `Groq accepts GROQ_API_KEY${count !== undefined ? ` (${count} models listed)` : ""}`);
+  } catch (error) {
+    const why = (error as { name?: string }).name === "TimeoutError" ? "no answer within 10 s" : "it could not be reached";
+    return check(false, `Groq ${why}: the run goes on without the agent team if it stays down`);
+  }
+}
+
 /** Preflight: everything a run needs, checked before any work or model quota is spent. */
 export async function preflight(config: OracleConfig, env: NodeJS.ProcessEnv = process.env, onCheck?: (check: Check) => void): Promise<Check[]> {
   const checks: Check[] = [];
@@ -93,6 +118,8 @@ export async function preflight(config: OracleConfig, env: NodeJS.ProcessEnv = p
       add("SonarQube reachable", false, (error as Error).message);
     }
   }
+  const team = await checkAgentTeam(config, env);
+  add(team.name, team.ok, team.detail, team.fatal);
   add("tests configured", config.tests.command.length > 0, config.tests.command.length > 0 ? config.tests.command.join(" ") : "no tests.command: repairs can be checked by SonarQube only, so every one needs human review", false);
   return checks;
 }
@@ -220,7 +247,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   }
   const ledger = Ledger.open(eventsPath, {
     runId: state.runId,
-    redactor: Redactor.fromEnv(["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]),
+    redactor: Redactor.fromEnv(["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"]),
     onAppend: (entry) => {
       observer.onEvent(entry);
       if (view) safely(() => view.event(entry));
@@ -247,7 +274,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     target: toJson(state.target),
     environment: toJson(environment),
     configFingerprint: state.configFingerprint,
-    config: toJson({ run: config.run, selection: config.selection, tests: config.tests, tirion: { ...config.tirion, providers: config.tirion.providers }, sonar: { ...config.sonar } })
+    config: toJson({ run: config.run, selection: config.selection, tests: config.tests, tirion: { ...config.tirion, providers: config.tirion.providers }, sonar: { ...config.sonar }, agents: config.agents })
   });
   if (orphans.length > 0) ledger.append("run.orphans_ended", { count: orphans.length, pids: orphans.map((p) => p.pid) });
   print(`${resuming ? "resuming" : "starting"} run ${state.runId} in ${runDir} (until ${state.deadline})`);

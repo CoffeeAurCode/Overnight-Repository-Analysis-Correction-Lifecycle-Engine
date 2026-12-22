@@ -4,6 +4,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { DEFAULT_MODELS, type AgentRole } from "./agents/models.ts";
 import { isObject } from "./util/json.ts";
 
 export type SoftwareQuality = "SECURITY" | "RELIABILITY" | "MAINTAINABILITY";
@@ -134,7 +135,21 @@ export interface OracleConfig {
     draftPrs: boolean;
     labels: string[];
   };
+  /**
+   * The Omega agent team (Scout -> Planner -> Engineer before a repair, Verifier after it). It prepares
+   * the work order for Tirion and can only make the verdict stricter; without it a run works as before.
+   * It needs GROQ_API_KEY in the environment: without the key the team is unavailable, never an error.
+   */
+  agents: {
+    enabled: boolean;
+    /** Model chain per role as `vendor:model`, tried in order; a role left out keeps its default chain. */
+    models: Record<AgentRole, string[]>;
+    /** The most one call of the team (the planning team or the verifier) may take, in milliseconds. */
+    timeoutMs: number;
+  };
 }
+
+const AGENT_ROLES = Object.keys(DEFAULT_MODELS) as AgentRole[];
 
 const SEVERITIES: ImpactSeverity[] = ["INFO", "LOW", "MEDIUM", "HIGH", "BLOCKER"];
 export const severityRank = (severity: string): number => SEVERITIES.indexOf(severity as ImpactSeverity);
@@ -173,9 +188,10 @@ export function defaultConfig(baseDir: string): Omit<OracleConfig, "target" | "s
       timeoutSec: 1800,
       maxModelRequests: 40,
       providers: DEFAULT_PROVIDERS,
-      hiddenEnv: ["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]
+      hiddenEnv: ["SONAR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"]
     },
-    github: { draftPrs: false, labels: ["oracle"] }
+    github: { draftPrs: false, labels: ["oracle"] },
+    agents: { enabled: true, models: Object.fromEntries(AGENT_ROLES.map((role) => [role, [...DEFAULT_MODELS[role]]])) as Record<AgentRole, string[]>, timeoutMs: 60_000 }
   };
 }
 
@@ -187,6 +203,7 @@ export function resolveConfig(input: unknown, baseDir: string, env: NodeJS.Proce
   const d = defaultConfig(baseDir);
   const i = input as OracleConfigInput;
   const target = i.target ?? {};
+  if (i.agents !== undefined && !isObject(i.agents)) throw new ConfigError('Invalid config:\n- "agents" must be an object like {"enabled": true, "models": {...}, "timeoutMs": 60000}');
   const config: OracleConfig = {
     baseDir,
     target: {
@@ -218,7 +235,8 @@ export function resolveConfig(input: unknown, baseDir: string, env: NodeJS.Proce
       providers: (i.tirion?.providers as ProviderTier[] | undefined) ?? d.tirion.providers,
       hiddenEnv: [...new Set([...d.tirion.hiddenEnv, ...(i.tirion?.hiddenEnv ?? [])])]
     },
-    github: { ...d.github, ...i.github } as OracleConfig["github"]
+    github: { ...d.github, ...i.github } as OracleConfig["github"],
+    agents: { ...d.agents, ...i.agents, models: { ...d.agents.models, ...(i.agents?.models as Partial<Record<AgentRole, string[]>> | undefined) } } as OracleConfig["agents"]
   };
   validate(config);
   return config;
@@ -267,6 +285,16 @@ function validate(c: OracleConfig): void {
     if (names.has(p.name)) problems.push(`duplicate provider tier name ${p.name}`);
     names.add(p.name);
     if (!(p.cooldownMinutes > 0)) problems.push(`provider ${p.name}: cooldownMinutes must be positive`);
+  }
+  if (typeof c.agents.enabled !== "boolean") problems.push("agents.enabled must be true or false");
+  if (!(typeof c.agents.timeoutMs === "number" && c.agents.timeoutMs >= 1000)) problems.push("agents.timeoutMs must be a number of at least 1000 (milliseconds)");
+  if (!isObject(c.agents.models)) problems.push("agents.models must be an object with one list of models per role");
+  else {
+    for (const role of Object.keys(c.agents.models)) if (!AGENT_ROLES.includes(role as AgentRole)) problems.push(`agents.models.${role}: unknown role (use ${AGENT_ROLES.join(", ")})`);
+    for (const role of AGENT_ROLES) {
+      const chain: unknown = c.agents.models[role];
+      if (!Array.isArray(chain) || chain.length === 0 || chain.some((m) => typeof m !== "string" || !/^[A-Za-z0-9_-]+:\S+$/.test(m))) problems.push(`agents.models.${role} must be a non-empty list of "vendor:model" strings`);
+    }
   }
   if (problems.length > 0) throw new ConfigError(`Invalid config:\n- ${problems.join("\n- ")}`);
 }

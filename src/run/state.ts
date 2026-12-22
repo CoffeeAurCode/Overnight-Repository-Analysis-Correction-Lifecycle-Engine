@@ -4,12 +4,39 @@
 
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { WorkOrder } from "../agents/answers.ts";
 import type { Decision, RepairEvidence } from "../pipeline/decide.ts";
 import type { PauseRecord } from "./progress.ts";
 import type { RankFactors } from "../pipeline/prioritise.ts";
 import type { ProviderState } from "../repair/providers.ts";
 
 export type IssueStatus = "queued" | "in_progress" | "verified" | "rejected" | "escalated" | "not_reached";
+
+/** What the planning team (Scout, Planner, Engineer) said before the repair. The trace stays in the journal and the evidence log. */
+export interface TeamTriage {
+  kind: "work_order" | "needs_person" | "unavailable";
+  /** `rework`: the order came from the verifier of an earlier attempt, so no model was asked for it. */
+  source?: "team" | "rework";
+  order?: WorkOrder;
+  reason?: string;
+}
+
+/** What the verifier said after the repair; a `rework` carries the work order for the next attempt. */
+export interface TeamReview {
+  kind: "confirm" | "doubt" | "rework" | "unavailable";
+  reasons?: string[];
+  reason?: string;
+  order?: WorkOrder;
+}
+
+/**
+ * The recorded decision: the final verdict (what the run acted on) and, beside it, who said what.
+ * `policy` is the fixed policy's own verdict from decide(); `review` is the team's, when it was asked.
+ */
+export interface RecordedDecision extends Decision {
+  policy?: Decision;
+  review?: TeamReview;
+}
 
 export interface AttemptRecord {
   n: number;
@@ -38,7 +65,9 @@ export interface AttemptRecord {
     claim?: { summary?: string; fixed?: boolean };
   };
   evidence?: RepairEvidence;
-  decision?: Decision;
+  /** The planning team's triage of this attempt (absent when the team was not asked, or in runs from before it existed). */
+  team?: { triage?: TeamTriage };
+  decision?: RecordedDecision;
   commit?: string;
   /** Analysis of the repaired code in the verification project, and the baseline analysis it was compared with. */
   verifyAnalysisId?: string;

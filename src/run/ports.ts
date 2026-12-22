@@ -2,6 +2,7 @@
 // call git, the SonarQube scanner and Web API, Tirion, the target's tests and GitHub; tests swap in
 // stand-ins so a whole run (including a crash and resume) can be checked without network or quota.
 
+import { prepareRepair, reviewRepair, teamUnavailable, type Cooldowns, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamOptions } from "../agents/index.ts";
 import type { OracleConfig } from "../config.ts";
 import * as git from "../git.ts";
 import * as github from "../github.ts";
@@ -37,6 +38,14 @@ export interface Ports {
   scan(request: Omit<ScanRequest, "token" | "hostUrl" | "organization" | "projectKey" | "timeoutSec"> & { projectKey?: string }): Promise<ScanResult>;
   tests(options: TestCommandOptions): Promise<TestRun>;
   tirion(request: TirionRunRequest): Promise<TirionRunSummary>;
+  /**
+   * The Omega agent team. Neither call throws: when the team cannot be asked (switched off, no key, a
+   * free tier that is down) it answers `unavailable` and the run goes on without it.
+   */
+  team: {
+    prepare(finding: RepairFinding): Promise<PrepareResult>;
+    review(input: ReviewInput): Promise<ReviewResult>;
+  };
   github: {
     openPullRequest: typeof github.openPullRequest;
     markReady: typeof github.markReady;
@@ -46,7 +55,11 @@ export interface Ports {
   };
 }
 
-export function realPorts(config: OracleConfig, client: SonarClient, token: string): Ports {
+export function realPorts(config: OracleConfig, client: SonarClient, token: string, env: NodeJS.ProcessEnv = process.env): Ports {
+  // One map for the whole run, so a model that answered 429 is left alone by the calls that follow.
+  const cooldowns: Cooldowns = new Map();
+  const teamOptions = (): TeamOptions => ({ models: config.agents.models, timeoutMs: config.agents.timeoutMs, cooldowns });
+  const noKey = () => (env.GROQ_API_KEY ? undefined : "GROQ_API_KEY is not set, so the agent team is not asked");
   return {
     now: () => new Date(),
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -95,6 +108,16 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
       ),
     tests: runTests,
     tirion: (request) => runTirion(request, config.tirion),
+    team: {
+      prepare: async (finding) => {
+        const missing = noKey();
+        return missing ? teamUnavailable(missing) : prepareRepair(finding, teamOptions());
+      },
+      review: async (input) => {
+        const missing = noKey();
+        return missing ? teamUnavailable(missing) : reviewRepair(input, teamOptions());
+      }
+    },
     github: {
       openPullRequest: github.openPullRequest,
       markReady: github.markReady,

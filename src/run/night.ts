@@ -11,6 +11,10 @@
 //   analysed, and its issues are merged into the queue (new code first).
 // - Each repair attempt is its own epoch (attempt-1, attempt-2, ...): Omega makes a failed step
 //   terminal for its epoch, so a retry is always a fresh, fully recorded attempt.
+// - The Omega agent team takes part in two short steps of each attempt: `triage` (before the plan: a
+//   work order for Tirion, or the Scout's word that a person should look at the issue) and `review`
+//   (after the checks: a second opinion that can only make the verdict stricter, or a new work order
+//   for the next attempt). Both are journaled like any step, so a resumed run never asks a model twice.
 // - A Tirion step that was interrupted mid-run (a pause or a crash) continues in the same Tirion
 //   session and the same worktree: what it had read and changed is kept, nothing is paid for twice.
 // - Verification never needs branch data: the repaired code and the baseline are analysed as the
@@ -27,6 +31,10 @@ import {
   type OmegaDurableTaskStepDefinition,
   type OmegaDurableTaskStepHandlerContext
 } from "@future-agi/omega-core";
+import type { WorkOrder } from "../agents/answers.ts";
+import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamTrace } from "../agents/team.ts";
+import { scrub } from "../agents/models.ts";
+import { finalVerdict } from "../agents/verdict.ts";
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import { prRepoOf } from "../config.ts";
 import type { Ledger } from "../evidence/ledger.ts";
@@ -36,7 +44,7 @@ import { planRepair, renderRepairPrompt, REPAIR_OUTPUT_SCHEMA, type PreviousAtte
 import { prioritise, type FileCoverage } from "../pipeline/prioritise.ts";
 import { chooseTier, nextRepairNotBefore, pacingSeconds, recordTierOutcome } from "../repair/providers.ts";
 import type { TirionRunSummary } from "../repair/tirion.ts";
-import { componentPath, type SonarIssue, type SonarRule } from "../sonar/client.ts";
+import { componentPath, ruleGuidance, type SonarIssue, type SonarRule } from "../sonar/client.ts";
 import type { ScanResult } from "../sonar/scanner.ts";
 import { isObject, toJson, type JsonValue } from "../util/json.ts";
 import { checkDiff } from "../verify/scope.ts";
@@ -44,7 +52,7 @@ import { compareIssueSets } from "../verify/sonar-diff.ts";
 import { newlyFailing, type TestRun } from "../verify/tests.ts";
 import { renderPrBody } from "../report/pr.ts";
 import type { Ports } from "./ports.ts";
-import { saveState, type AttemptRecord, type BaselineRecord, type IssueRecord, type RunState } from "./state.ts";
+import { saveState, type AttemptRecord, type BaselineRecord, type IssueRecord, type RecordedDecision, type RunState, type TeamReview, type TeamTriage } from "./state.ts";
 
 const CLAIM_LEASE_MS = 4 * 60 * 60 * 1000;
 const MAX_UNCOUNTED_ATTEMPTS = 8;
@@ -579,6 +587,76 @@ interface AttemptContext {
   previous: PreviousAttempt[];
   /** The repair step was cut off: continue its Tirion session. */
   continueRepair?: boolean;
+  /** The work order the verifier of an earlier attempt asked for; used in place of a fresh triage. */
+  inherited?: WorkOrder;
+}
+
+/** The journaled result of `triage`: the team's answer, or the order an earlier attempt's review left behind. */
+type TriageResult =
+  | { kind: "work_order"; order: WorkOrder; source: "team" | "rework"; trace?: TeamTrace }
+  | { kind: "needs_person"; reason: string; trace?: TeamTrace }
+  | { kind: "unavailable"; reason: string; trace?: TeamTrace };
+
+/** The journaled result of `review`: the verifier's answer, or why nobody was asked. */
+type ReviewStepResult = ReviewResult | { skipped: true; reason: string };
+
+/** What the evidence log shows of one call of the team; it is written when the step runs, never on a replay. */
+function logTeam(run: RunContext, step: "triage" | "review", a: AttemptContext, result: PrepareResult | ReviewResult): void {
+  const labels = { step, issue: a.item.issueKey, attempt: a.attempt.n };
+  for (const turn of result.trace.agents) {
+    run.ledger.append("agent.turn", {
+      ...labels,
+      agent: turn.agent,
+      model: turn.model,
+      requests: turn.requests,
+      failedRequests: turn.failedRequests,
+      inputTokens: turn.inputTokens,
+      outputTokens: turn.outputTokens,
+      totalTokens: turn.totalTokens,
+      durationMs: turn.durationMs,
+      ...(turn.fallbacks.length > 0 ? { fallbacks: toJson(turn.fallbacks) } : {})
+    });
+  }
+  for (const handoff of result.trace.handoffs) run.ledger.append("agent.handoff", { ...labels, from: handoff.from, to: handoff.to, reason: handoff.reason });
+  if (result.kind === "unavailable") run.ledger.append("agent.unavailable", { ...labels, reason: result.reason });
+}
+
+/** Asks the team; whatever goes wrong comes back as `unavailable`, because the run must go on without it. */
+async function askTeam<T extends PrepareResult | ReviewResult>(ask: () => Promise<T>): Promise<T | ReturnType<typeof teamUnavailable>> {
+  try {
+    const result = await ask();
+    // The journal and the state file keep this text, and only the evidence log has a redactor: scrub it here too.
+    return result.kind === "unavailable" ? { ...result, reason: scrub(result.reason) } : result;
+  } catch (error) {
+    return teamUnavailable(`the agent team failed: ${(error as Error).message.slice(0, 300)}`);
+  }
+}
+
+/**
+ * The work order an earlier attempt of this issue left for the next one, read from the recorded state
+ * (never from memory, so it survives a crash): the order its review asked for, or, when that attempt
+ * did not count (a provider failure, so there was no repair to review), the one it was itself given:
+ * the planning team is not asked twice about the same work.
+ */
+function inheritedOrder(item: IssueRecord, current: AttemptRecord): WorkOrder | undefined {
+  for (const earlier of item.attempts.filter((x) => x.n < current.n).reverse()) {
+    const review = earlier.decision?.review;
+    if (review?.kind === "rework" && review.order) return review.order;
+    const triage = earlier.team?.triage;
+    if (!earlier.counted && triage?.kind === "work_order" && triage.order) return triage.order;
+    if (earlier.counted) return undefined;
+  }
+  return undefined;
+}
+
+/** The order the fixed plan amounts to, for a reviewer when no team work order was given. */
+function fixedPlanOrder(task: RepairTask): WorkOrder {
+  return {
+    approach: `No work order from a planning team: Tirion got the fixed plan for ${task.rule} (${task.message}) at ${task.file}, lines ${task.startLine}-${task.endLine}.`,
+    steps: ["Make the smallest correct change that resolves the issue."],
+    files: task.allowedFiles,
+    watchOutFor: [`at most ${task.maxChangedLines} changed lines in total`, "existing tests are protected", "keep behaviour and public signatures"]
+  };
 }
 
 const branchFor = (runId: string, issueKey: string, n: number) => `oracle/${runId}/${issueKey.slice(-10).replace(/[^A-Za-z0-9_-]/g, "")}-a${n}`;
@@ -611,6 +689,24 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
   // Counted attempts before this one (this attempt is already in the list).
   const countedSoFar = a.item.attempts.filter((x) => x.counted && x !== a.attempt).length;
   const skipped = (reason: string) => ok({ skipped: true, reason });
+  /** Why the Scout stopped this attempt before any repair, if it did: every step after `triage` is then skipped. */
+  const halted = (ctx: { priorResults: Prior }): string | undefined => {
+    const triage = prior<TriageResult>(ctx, "triage");
+    return triage?.kind === "needs_person" ? "the Scout says a person should look at this" : undefined;
+  };
+  /** The lowest line coverage of the files in scope, or unset when no test run reported any. */
+  const coverage = (): number | undefined => {
+    const known = (a.baseline.tests.coverage ?? []).filter(([file]) => a.task.allowedFiles.includes(file)).map(([, rate]) => rate);
+    return known.length > 0 ? Math.min(...known) : undefined;
+  };
+  const finding = (code: RepairFinding["code"]): RepairFinding => {
+    const guidance = ruleGuidance(a.rule, 1500);
+    const lowest = coverage();
+    return { task: a.task, severity: a.item.severity, ...(guidance ? { ruleText: guidance } : {}), code, ...(lowest !== undefined ? { coverage: lowest } : {}), ...(a.previous.length > 0 ? { previous: a.previous } : {}) };
+  };
+  // The team sees more of the code than Tirion's prompt shows; the prompt keeps its own, narrower window.
+  const TEAM_CONTEXT = 15;
+  const PROMPT_CONTEXT = 4;
 
   return [
     {
@@ -623,18 +719,36 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       }
     },
     {
+      // The planning team's work order, asked for once per attempt and journaled: a resumed run replays
+      // the answer. An earlier attempt's review can have left a new order; then no model is asked at all.
+      stepId: "triage",
+      stepKind: "activity",
+      handler: async () => {
+        if (!config.agents.enabled) return ok({ kind: "unavailable", reason: "the agent team is switched off (agents.enabled is false)" } satisfies TriageResult);
+        if (a.inherited) return ok({ kind: "work_order", order: a.inherited, source: "rework" } satisfies TriageResult);
+        const code = readCode(worktree, a.task.file, a.task.startLine - TEAM_CONTEXT, a.task.endLine + TEAM_CONTEXT);
+        const result = await askTeam(() => ports.team.prepare(finding(code)));
+        logTeam(run, "triage", a, result);
+        return ok(result.kind === "work_order" ? { ...result, source: "team" } : result);
+      }
+    },
+    {
       stepId: "plan",
       stepKind: "activity",
-      handler: () => {
-        const code = readCode(worktree, a.task.file, a.task.startLine - 4, a.task.endLine + 4);
+      handler: (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
+        const rows = readCode(worktree, a.task.file, a.task.startLine - TEAM_CONTEXT, a.task.endLine + TEAM_CONTEXT);
+        const triage = prior<TriageResult>(ctx, "triage");
         const prompt = renderRepairPrompt(a.task, {
           ...(a.rule ? { rule: a.rule } : {}),
-          code,
+          code: rows.filter((row) => row.line >= a.task.startLine - PROMPT_CONTEXT && row.line <= a.task.endLine + PROMPT_CONTEXT),
           testCommand: config.tests.command,
           previous: a.previous,
-          knownFailing: a.baseline.tests.failing
+          knownFailing: a.baseline.tests.failing,
+          ...(triage?.kind === "work_order" ? { workOrder: triage.order } : {})
         });
-        return ok({ task: a.task, prompt });
+        // The code is kept for the review, which must show the code as it was before the repair.
+        return ok({ task: a.task, prompt, code: rows });
       }
     },
     {
@@ -642,6 +756,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepKind: "activity",
       input: { tier: a.tier.name, model: a.tier.model },
       handler: async (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
         const { prompt } = prior<{ prompt: string }>(ctx, "plan")!;
         const before = a.continueRepair ? agentProgress(join(dir, "tirion-events.jsonl")) : undefined;
         run.ledger.append(before ? "tirion.resumed" : "tirion.started", {
@@ -655,7 +770,8 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
     {
       stepId: "diff",
       stepKind: "activity",
-      handler: async () => {
+      handler: async (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
         const diff = await ports.git.captureDiff(worktree, baseSha);
         writeFileSync(join(dir, "repair.patch"), diff.patch, "utf8");
         return ok({ files: diff.files, added: diff.added, removed: diff.removed });
@@ -665,6 +781,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepId: "scope",
       stepKind: "activity",
       handler: (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
         const diff = prior<{ files: never[]; added: number; removed: number }>(ctx, "diff")!;
         return ok(checkDiff({ ...diff, patch: "" }, a.task, config.tests.protectedPaths));
       }
@@ -673,6 +790,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepId: "tests",
       stepKind: "activity",
       handler: async (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
         const blocked = blockedBefore(evidenceOf(ctx), "tests");
         if (blocked) return skipped(blocked);
         const baseline = a.baseline.tests;
@@ -700,6 +818,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       stepId: "verify",
       stepKind: "activity",
       handler: async (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
         const blocked = blockedBefore(evidenceOf(ctx), "sonar");
         if (blocked) return skipped(blocked);
         const scan = await withHeartbeat(run, `SonarQube analysis of the repair of ${a.item.issueKey}`, () =>
@@ -724,9 +843,58 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       }
     },
     {
+      // A second opinion on the finished checks. No evidence, no request: a provider failure or an empty
+      // diff gives the verifier nothing to judge. It can only make the verdict stricter (see `decision`).
+      stepId: "review",
+      stepKind: "activity",
+      handler: async (ctx) => {
+        if (halted(ctx)) return skipped(halted(ctx)!);
+        if (!config.agents.enabled) return skipped("the agent team is switched off (agents.enabled is false)");
+        const evidence = evidenceOf(ctx);
+        if (decide(evidence, countedSoFar + 1, a.task.maxAttempts).verdict === "provider_retry") return skipped("model provider problem: there is no repair to review");
+        if (!evidence.diff || evidence.diff.files.length === 0) return skipped("the repair made no change: there is nothing to review");
+        let diff: string;
+        try {
+          diff = readFileSync(join(dir, "repair.patch"), "utf8");
+        } catch (error) {
+          const result = teamUnavailable(`the diff could not be read: ${(error as Error).message.slice(0, 200)}`);
+          logTeam(run, "review", a, result);
+          return ok(result);
+        }
+        const triage = prior<TriageResult>(ctx, "triage");
+        const input: ReviewInput = {
+          ...finding(prior<{ code?: RepairFinding["code"] }>(ctx, "plan")?.code ?? []),
+          order: triage?.kind === "work_order" ? triage.order : fixedPlanOrder(a.task),
+          diff,
+          diffEvidence: evidence.diff,
+          ...(evidence.tests ? { tests: evidence.tests } : {}),
+          ...(evidence.sonar ? { sonar: evidence.sonar } : {}),
+          attemptsUsed: countedSoFar + 1,
+          maxAttempts: a.task.maxAttempts
+        };
+        const result = await askTeam(() => ports.team.review(input));
+        logTeam(run, "review", a, result);
+        return ok(result);
+      }
+    },
+    {
+      // The fixed policy decides; the review can only make that stricter (finalVerdict). Both are kept, so
+      // the log shows who said what. A Scout that sent the issue to a person ends the attempt here.
       stepId: "decision",
       stepKind: "activity",
-      handler: (ctx) => ok(decide(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts))
+      handler: (ctx) => {
+        const triage = prior<TriageResult>(ctx, "triage");
+        if (triage?.kind === "needs_person") {
+          const stopped: Decision = { verdict: "escalate", failed: [], unchecked: [], reasons: [`the planning team's Scout judged that no safe automatic repair is realistic, so a person should look at this: ${triage.reason}`] };
+          return ok({ ...stopped, policy: stopped } satisfies RecordedDecision);
+        }
+        const policy = decide(evidenceOf(ctx), countedSoFar + 1, a.task.maxAttempts);
+        const review = prior<ReviewStepResult & { skipped?: boolean }>(ctx, "review");
+        if (!review || review.skipped === true) return ok({ ...policy, policy } satisfies RecordedDecision);
+        const asked = review as ReviewResult;
+        const said: TeamReview = asked.kind === "rework" ? { kind: "rework", order: asked.order } : asked.kind === "unavailable" ? { kind: "unavailable", reason: asked.reason } : { kind: asked.kind, reasons: asked.reasons };
+        return ok({ ...finalVerdict(policy, asked), policy, review: said } satisfies RecordedDecision);
+      }
     },
     {
       stepId: "commit",
@@ -800,7 +968,7 @@ function readCode(worktree: string, file: string, from: number, to: number): { l
 /** Folds an attempt's journal receipt into its record. */
 function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochReceipt): void {
   const result = <T>(id: string) => receipt.steps.find((s) => s.stepId === id && s.status === "succeeded")?.result as T | undefined;
-  const t = result<TirionRunSummary>("repair");
+  const t = tirionSummary(receipt);
   if (t) {
     attempt.tirion = {
       ...(t.continued ? { continued: t.continued } : {}),
@@ -815,7 +983,12 @@ function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochRec
     };
     if (t.model) attempt.model = t.model;
   }
-  const decision = result<Decision>("decision");
+  const triage = result<TriageResult>("triage");
+  if (triage) {
+    const { trace: _trace, ...kept } = triage;
+    attempt.team = { triage: kept as TeamTriage };
+  }
+  const decision = result<RecordedDecision>("decision");
   if (decision) attempt.decision = decision;
   const commit = result<{ commit?: string }>("commit");
   if (commit?.commit) attempt.commit = commit.commit;
@@ -826,9 +999,15 @@ function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochRec
   if (pr?.number && pr.url) attempt.pr = { number: pr.number, url: pr.url, createdAt: pr.createdAt ?? "", ...(pr.finalState ? { finalState: pr.finalState } : {}) };
 }
 
+/** Tirion's summary, unless the repair step was skipped (the Scout sent the issue to a person). */
+function tirionSummary(receipt: OmegaDurableTaskEpochReceipt): TirionRunSummary | undefined {
+  const t = receipt.steps.find((s) => s.stepId === "repair" && s.status === "succeeded")?.result as (TirionRunSummary & { skipped?: boolean }) | undefined;
+  return t && t.skipped !== true ? t : undefined;
+}
+
 function evidenceSummary(receipt: OmegaDurableTaskEpochReceipt): RepairEvidence | undefined {
   const result = <T>(id: string) => receipt.steps.find((s) => s.stepId === id && s.status === "succeeded")?.result as T | undefined;
-  const t = result<TirionRunSummary>("repair");
+  const t = tirionSummary(receipt);
   if (!t) return undefined;
   const evidence: RepairEvidence = { tirion: { outcome: t.outcome, ...(t.detail ? { detail: t.detail } : {}) } };
   const scope = result<RepairEvidence["diff"]>("scope");
@@ -879,8 +1058,12 @@ function summariseStep(stepId: string, r: Record<string, unknown> | undefined): 
       return toJson({ ran: r.ran, total: r.total, failing: (r.failing as unknown[] | undefined)?.length, newlyFailing: r.newlyFailing, error: r.error });
     case "verify":
       return toJson({ ok: r.ok, analysisId: r.analysisId, baselineAnalysisId: r.baselineAnalysisId, targetFixed: r.targetFixed, target: r.target, newIssues: r.newIssues, alsoFixed: r.alsoFixed, error: r.error });
+    case "triage":
+      return toJson({ kind: r.kind, source: r.source, reason: r.reason, files: (r.order as WorkOrder | undefined)?.files });
+    case "review":
+      return toJson({ kind: r.kind, reasons: r.reasons, reason: r.reason, files: (r.order as WorkOrder | undefined)?.files });
     case "decision":
-      return toJson({ verdict: r.verdict, failed: r.failed, unchecked: r.unchecked, reasons: r.reasons });
+      return toJson({ verdict: r.verdict, failed: r.failed, unchecked: r.unchecked, reasons: r.reasons, policy: (r.policy as Decision | undefined)?.verdict, review: (r.review as TeamReview | undefined)?.kind });
     case "commit":
       return toJson({ commit: r.commit });
     case "push":
@@ -1066,7 +1249,8 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     .map((x) => ({ attempt: x.n, outcome: x.decision!.verdict, reasons: x.decision!.reasons }));
   let receipt: OmegaDurableTaskEpochReceipt;
   try {
-    receipt = await runAttempt(run, journal, { baseline: attemptBaseline, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous, continueRepair: takeOver.includes("repair") }, takeOver);
+    const inherited = inheritedOrder(item, attempt);
+    receipt = await runAttempt(run, journal, { baseline: attemptBaseline, item, issue, ...(rule ? { rule } : {}), task, tier, attempt, previous, continueRepair: takeOver.includes("repair"), ...(inherited ? { inherited } : {}) }, takeOver);
   } catch (error) {
     receipt = { status: "failed", steps: [], summary: (error as Error).message } as unknown as OmegaDurableTaskEpochReceipt;
   }
@@ -1076,7 +1260,7 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
   attempt.endedAt = ports.now().toISOString();
 
   // Provider bookkeeping.
-  const t = receipt.steps.find((s) => s.stepId === "repair" && s.status === "succeeded")?.result as TirionRunSummary | undefined;
+  const t = tirionSummary(receipt);
   if (t) {
     const kind = t.outcome === "quota" || t.outcome === "provider_unavailable" || t.outcome === "config_error" ? t.outcome : t.outcome === "success" || t.outcome === "invalid_output" ? "success" : "other";
     const note = recordTierOutcome(tier, state.providers, kind, t.providerRequests ?? t.modelSteps ?? 0, ports.now(), t.detail);
@@ -1090,7 +1274,10 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     run.ledger.append("attempt.error", { issue: key, attempt: attempt.n, reason: attempt.interrupted });
   } else {
     const decision = attempt.decision!;
-    if (decision.verdict === "provider_retry") {
+    // A Scout that sent the issue to a person ended the attempt before any repair: nothing failed, and
+    // no repair was started, so it counts neither against the issue's attempts nor against the pacing.
+    const handedToPerson = attempt.team?.triage?.kind === "needs_person";
+    if (decision.verdict === "provider_retry" || handedToPerson) {
       attempt.counted = false;
       // The provider failed before doing the work: the next tier may start without a pacing wait.
       if (pacingBefore === undefined) delete state.lastRepairStartAt;

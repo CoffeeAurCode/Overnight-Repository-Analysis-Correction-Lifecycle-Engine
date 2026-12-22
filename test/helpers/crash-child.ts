@@ -5,6 +5,7 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startRun } from "../../src/run/driver.ts";
+import { ORDER, traceOf } from "./team.ts";
 import { createRepo, makeWorld, worldConfig } from "./world.ts";
 
 const dir = process.argv[2]!;
@@ -17,6 +18,8 @@ const hang = async () => {
   if (pause) setTimeout(() => pauseRun("Ctrl+P"), 50);
   await new Promise(() => setInterval(() => undefined, 1000));
 };
+// "triage": the planning team answers with a work order, and Tirion hangs right after it: the crash comes after `triage` is journaled.
+if (mode === "triage") world.ports.team.prepare = async (finding) => ({ kind: "work_order", order: ORDER, trace: traceOf(["scout", "planner", "engineer"]) });
 const { scan, tests, tirion } = world.ports;
 let scans = 0;
 const hangAt = { "baseline-scan": 1, verify: 3 }[mode];
@@ -33,6 +36,7 @@ world.ports.tests = async (options) => {
   return tests(options);
 };
 world.ports.tirion = async (request) => {
+  if (mode === "triage") await hang();
   if (mode !== "repair") return tirion(request);
   // Half way: one file read, one edit made, and then nothing.
   let id = 0;
