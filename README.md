@@ -157,7 +157,7 @@ node bin/oracle.mjs report  runs/<run-id>    # rebuild report.md / report.html
 node bin/oracle.mjs verify-log runs/<run-id> # recompute the evidence log's hash chain
 ```
 
-Three real runs, good and bad, are in [`examples/`](examples/README.md).
+Three real runs, good and bad, are in [`runs/`](runs/README.md).
 
 ### What a run leaves behind
 

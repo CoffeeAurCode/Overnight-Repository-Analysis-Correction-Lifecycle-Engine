@@ -16,8 +16,22 @@ npm-debug.log*
 # Omega local stores (run stores, subagent sessions, mailboxes, built docs)
 .omega/
 
-# O.R.A.C.L.E run output (evidence, logs, worktrees): kept out of the source repo
-runs/
+# O.R.A.C.L.E run output stays local (clones, environments, coverage, logs). Only the chosen runs
+# below are published, and only their reports, evidence log, patches and PR texts.
+runs/*
+!runs/README.md
+!runs/20261220-211739Z-sny0/
+!runs/20261221-050430Z-09jm/
+!runs/20261221-184612Z-leo9/
+runs/*/*
+!runs/*/report.html
+!runs/*/report.md
+!runs/*/events.jsonl
+!runs/*/attempts/
+runs/*/attempts/*/*/*
+!runs/*/attempts/*/*/repair.patch
+!runs/*/attempts/*/*/pr-body.md
+
 
 # OS / editor
 .DS_Store

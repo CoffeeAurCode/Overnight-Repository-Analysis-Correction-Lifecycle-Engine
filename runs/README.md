@@ -1,4 +1,4 @@
-# Example runs
+# Runs
 
 Three real, unattended runs of O.R.A.C.L.E on [a fork of bolna](https://github.com/CoffeeAurCode/bolna), a public Python voice-agent project. They are test runs: some of the bugs were put into the fork on purpose, to see whether they would be found. The results are shown as they came out, including the bad ones.
 
@@ -13,7 +13,7 @@ Three real, unattended runs of O.R.A.C.L.E on [a fork of bolna](https://github.c
 ## What is in each folder
 
 - `report.html`, `report.md`: the morning report. Download `report.html` and open it in a browser; GitHub only shows its source. Both were written again from the original records with the current design, with local folder names shortened.
-- `events.jsonl`: the evidence log, exactly as it was written. Check it with `node bin/oracle.mjs verify-log examples/<run>/events.jsonl`.
-- `fixes/`: the change each attempt made. `pr-NN.patch` became pull request NN, with its description in `pr-NN.md`.
+- `events.jsonl`: the evidence log, exactly as it was written. Check it with `node bin/oracle.mjs verify-log runs/<run>/events.jsonl`.
+- `attempts/<issue>/a<n>/`: the change each attempt made (`repair.patch`) and, when it became a pull request, its description (`pr-body.md`).
 
-Paths under `runs/` in the reports point to files that are not published here: coverage and test output, scanner logs and the working copies.
+Coverage and test output, scanner logs, journals and working copies are not published. Your own runs land in this folder too, and git ignores them.
