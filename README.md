@@ -1,0 +1,217 @@
+<img src="docs/images/mascot-chill.png" alt="The Coffee Aur Code mug mascot asleep under a blanket" width="150" align="right">
+
+# O.R.A.C.L.E
+
+**Overnight Repository Analysis Correction Lifecycle Engine.** Point it at a public GitHub repo before you log off. It pulls the repo's SonarQube Cloud issues, hands one bounded fix at a time to a coding agent, checks every fix with the repo's own tests and a fresh SonarQube scan, and opens a pull request only for the fixes that pass. In the morning there's a report of what it did, what it rejected, and why.
+
+SonarQube finds the issues, [Omega](https://github.com/future-agi/omega) runs the night, and [Tirion](https://tirioncode.com) makes the code changes. None of them judges its own work.
+
+<br clear="right">
+
+## How a run works
+
+<img src="docs/images/mascot-debugging.png" alt="The mug mascot inspecting a bug with a magnifying glass" width="100" align="right">
+
+```mermaid
+flowchart TD
+  D["Discover<br/>scan the base branch, pin the commit"] --> P["Prioritise<br/>rank issues, defer risky ones"]
+  P --> PL["Plan<br/>scope + acceptance criteria"]
+  PL --> R["Repair<br/>Tirion, isolated git worktree"]
+  R --> V["Verify<br/>tests + SonarQube rescan + diff bounds"]
+  V --> DE{"Decide<br/>fixed policy, no model"}
+  DE -->|accept| PR["Push branch, open PR"]
+  DE -->|retry| R
+  DE -->|reject / escalate| REP["Morning report"]
+  PR --> REP
+  PR -.->|"re-sync: base branch moved"| D
+```
+
+1. **Discover.** Scans the current head of the base branch with SonarQube, waits for the analysis, and pins that commit. Every repair starts from exactly that commit, so issue line numbers stay correct.
+2. **Prioritise.** Scores each issue as `impact × verifiability ÷ risk`. Impact comes from severity and the kind of issue (security, reliability, maintainability), verifiability from test coverage, and risk from Sonar's effort estimate and how many files and lines are involved. Issues that are too big are deferred with a written reason. Issues that appeared in the last few days get a boost, so fresh regressions go first.
+3. **Plan.** Turns one issue into a bounded task. It lists the files the repair may touch, including the other files on a security issue's data path, plus machine-checkable acceptance criteria, all fixed before the agent starts.
+4. **Repair.** Runs Tirion headlessly in its own git worktree, with a sandboxed shell, no permission prompts, a model-request cap and a timeout.
+5. **Verify.** Runs the test suite, checks the diff against the plan, and re-analyses the change with SonarQube.
+6. **Decide.** A fixed policy maps the evidence to accept, retry, reject or escalate. What the agent says about its own fix is recorded but never used.
+7. **Report.** Writes `report.md` and `report.html` in three sections: verified fixes with open PRs, failed or rejected repairs, and work left for a human.
+
+The run checks the base branch again every 20 minutes. If new commits have landed, it pins and scans the new commit, and its fresh issues join the queue.
+
+## The hard parts
+
+<img src="docs/images/mascot-thinking.png" alt="The mug mascot thinking, with a question mark" width="90" align="right">
+
+### The repair agent never approves itself
+
+Decide is plain TypeScript over evidence (`src/pipeline/decide.ts`). A fix counts only if SonarQube no longer reports it, no new issue appeared, no test newly fails, and the diff stayed inside its planned files and line budget. Test files are protected, so the agent can't fix a bug by editing the test that catches it.
+
+### Verification works on SonarQube Cloud's Free plan
+
+The Free plan only lets you read results for the main branch, so the usual "analyse the repair branch" approach returns HTTP 403. Instead, O.R.A.C.L.E analyses the baseline and each repair as the main branch of a separate public project (`<projectKey>_oracle_verify`) and compares open issues by (rule, file) counts. A count that drops means the target is fixed; a count that rises means a new issue. `fixedInPullRequest` turned out to be silently ignored on SonarQube Cloud, so it is never trusted.
+
+### Crash-safe without spending model quota twice
+
+Each stage is an Omega durable-task step, checkpointed to a journal, so a resumed run replays recorded results instead of redoing them. A Tirion step that was running when the process died is never re-sent, because it may already have spent quota. The attempt is closed as interrupted and a new one starts. One of the tests kills a run with SIGKILL mid-repair and resumes it.
+
+### A flaky test can't sink a repair
+
+The baseline suite runs twice, and any test that fails in either run counts as already failing. Only tests that newly fail can block a fix. Tests that disappear count as failing too.
+
+### The log can be checked, not just read
+
+Every event goes to an append-only JSONL file. Each line carries a UTC timestamp and the SHA-256 of the line before it, and is fsynced as it's written. `oracle verify-log` recomputes the chain and reports the longest silence between events. SonarQube analysis dates and GitHub PR times give independent timestamps to compare against.
+
+### Bounded by default
+
+There are limits on files per repair, changed lines, Sonar effort, attempts per issue, repairs per run, model requests and wall-clock time. Tirion runs with workspace-only access and a required shell sandbox, and `SONAR_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN` are removed from its environment. If a model provider hits a usage limit, it rests while the next one in the chain takes over. When every provider is resting, the run waits and logs that it is waiting; it never fills the log with fake activity.
+
+## Limits
+
+<img src="docs/images/mascot-overwhelmed.png" alt="The mug mascot overwhelmed by flying papers" width="110" align="right">
+
+- **Passing every check does not prove a change is right.** Where tests are thin, a fix can satisfy SonarQube's rule and the suite and still change behaviour. Async cancellation code is the usual suspect. That is why O.R.A.C.L.E opens PRs and never merges: a person reads each diff.
+- Public repositories only. PRs go only to repos you own, maintain or have forked.
+- Developed and run on Windows 11 with a Python target. The code avoids OS-specific paths, and keep-awake has macOS (`caffeinate`) and Linux (`systemd-inhibit`) branches, but those platforms haven't been run end to end.
+- Tirion is in beta, and runs on your own model provider. On a Claude subscription, its usage limits cap how much a night can do.
+- Two issues fixed by the same lines become two separate repairs and two PRs that may conflict.
+
+## Setup
+
+You need:
+
+| Tool | Why | Check |
+|---|---|---|
+| Node.js 22.18 or newer | runs the TypeScript directly, no build step | `node --version` |
+| git | clones and worktrees | `git --version` |
+| GitHub CLI, signed in | opens PRs; `gh auth setup-git` lets git push | `gh auth status` |
+| Tirion, signed in to a provider | makes the code changes | `tirion --version` |
+| SonarQube Cloud organization and token | finds and verifies issues | |
+
+The target repo must be public, have a SonarQube Cloud project, and have a test command that can write a JUnit XML report.
+
+```bash
+git clone https://github.com/CoffeeAurCode/Overnight-Repository-Analysis-Correction-Lifecycle-Engine.git oracle
+cd oracle
+npm install
+```
+
+**Tirion.** Install it from [tirioncode.com](https://tirioncode.com), then sign in with `tirion auth login`, or add an API key with `tirion auth set <provider>`. The provider tiers in the config name these profiles.
+
+**GitHub.** Run `gh auth login` and `gh auth setup-git`.
+
+**SonarQube Cloud.** Create a project for the target repo, choosing the manual/CI analysis method. On the project's **Administration > Analysis Method** page, turn **Automatic Analysis** off, otherwise the scans O.R.A.C.L.E runs are refused. Create a personal access token under **My Account > Access Tokens**. The verification project is created on the first run.
+
+**Secrets** go in `.env`, which is git-ignored:
+
+```bash
+cp .env.example .env
+# set SONAR_TOKEN=... (and SONAR_ORGANIZATION if you leave it out of the config)
+```
+
+**Configuration** goes in `oracle.config.json`, also git-ignored:
+
+```bash
+cp oracle.config.example.json oracle.config.json
+```
+
+Set `target.repo`, `target.baseBranch`, `sonar.organization`, `sonar.projectKey`, and `tests.command`. In `tests.command`, `{junit}` and `{coverage}` are replaced with report paths. The example's provider list includes free tiers. Delete the ones you haven't set a key for, or they'll be skipped as misconfigured.
+
+Then check everything without spending anything:
+
+```bash
+node bin/oracle.mjs doctor
+```
+
+`doctor` checks Node, git, `gh` and its sign-in, that the target is public, that you can push to the PR repo, Tirion and its provider, the SonarQube token, project and verification project, and the test command.
+
+## Run it
+
+<img src="docs/images/mascot-running.png" alt="The mug mascot running" width="110" align="right">
+
+```bash
+node bin/oracle.mjs run
+```
+
+The run lasts `run.durationHours` (6 by default), or less if it runs out of work. Keep the machine plugged in. While the run is going, it asks the OS not to idle-sleep, but closing a laptop lid can still suspend it.
+
+From a second terminal:
+
+```bash
+node bin/oracle.mjs status  runs/<run-id>    # phase, current issue and step, counts
+node bin/oracle.mjs watch   runs/<run-id>    # follow events live
+node bin/oracle.mjs stop    runs/<run-id>    # finish the current step, then write the report
+node bin/oracle.mjs resume  runs/<run-id>    # continue after a crash or a hard stop
+node bin/oracle.mjs report  runs/<run-id>    # rebuild report.md / report.html
+node bin/oracle.mjs verify-log runs/<run-id> # recompute the evidence log's hash chain
+```
+
+You can also open `runs/<run-id>/live.html` in a browser. It refreshes itself.
+
+### What a run leaves behind
+
+```text
+runs/<run-id>/
+  events.jsonl   hash-chained evidence log (the source of truth)
+  journal.jsonl  Omega durable-task journal (what resume replays)
+  state.json     queue, issues, attempts, provider state
+  status.json    live status; live.html renders it
+  baselines/     test reports and scans of each pinned baseline
+  attempts/<issue>/a<n>/
+                 task.md, Tirion's command, events, result and answer,
+                 repair.patch, test reports, verification scan, pr-body.md
+  report.md, report.html
+```
+
+## Configuration
+
+`oracle.config.example.json` shows every common setting. These are the ones you're most likely to change:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `run.durationHours` | 6 | Deadline; no new repair starts after it |
+| `run.maxRepairs` | 30 | Issues that get a repair in one run |
+| `run.maxAttemptsPerIssue` | 2 | Tries per issue (provider outages don't count) |
+| `run.resyncMinutes` | 20 | How often to check the base branch for new commits; `0` turns it off |
+| `selection.maxChangedLines` | 80 | Line budget for one repair |
+| `selection.maxFilesPerRepair` | 3 | File budget for one repair |
+| `selection.excludeRules` | `[]` | SonarQube rules never to repair |
+| `selection.newCodeBoost` | 2 | Priority multiplier for issues from the last `newCodeDays` days |
+| `tests.baselineRuns` | 2 | Baseline suite runs used to detect flaky tests |
+| `tirion.providers` | Claude Sonnet, then Haiku | Model fallback chain, tried in order |
+| `github.draftPrs` | `false` | Open PRs as drafts |
+
+Repairs are spaced over the run (`duration / maxRepairs / 2` seconds apart, unless `run.minSecondsBetweenRepairs` is set) so a model's usage limits aren't spent in the first hour. Every run records its full config, with a fingerprint, in the first line of its evidence log.
+
+## Project layout
+
+```text
+bin/oracle.mjs        the `oracle` command
+src/run/              the night: driver, durable steps, re-sync, state
+src/pipeline/         prioritise, plan, decide (deterministic, no model)
+src/repair/           the headless Tirion contract and provider tiers
+src/sonar/            scanner, analysis polling, Web API client
+src/verify/           test reports, diff bounds, SonarQube comparison
+src/evidence/         the hash-chained evidence log
+src/report/           morning report and PR text
+src/observe/          live status, console lines, metrics
+```
+
+## Tests
+
+<img src="docs/images/mascot-celebrating.png" alt="The mug mascot celebrating with confetti" width="110" align="right">
+
+```bash
+npm run check
+```
+
+That runs a type check, then 47 tests with Node's built-in test runner. They include full runs in a stand-in world (real git, stand-in SonarQube, Tirion, test suite and GitHub), a run that picks up a bug pushed partway through, the SIGKILL-and-resume test, and real Tirion result files captured from the CLI (`test/fixtures/`). They need no network access and no tokens.
+
+## License
+
+[Apache-2.0](LICENSE)
+
+<br clear="right">
+
+<p align="center">
+  <a href="https://github.com/CoffeeAurCode"><img src="docs/images/logo.png" alt="Coffee Aur Code" width="44"></a><br>
+  <sub>Built by <a href="https://github.com/CoffeeAurCode">@CoffeeAurCode</a></sub>
+</p>
