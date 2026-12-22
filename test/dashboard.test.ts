@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { renderDashboard, width } from "../src/observe/dashboard.ts";
 import { changedLines, clean, NightFeed, type FeedItem, type Mood } from "../src/observe/feed.ts";
-import { MUG_ROWS, MUG_WIDTH, mugFrame } from "../src/observe/pixel-mug.ts";
+import { fg, MUG_ROWS, MUG_WIDTH, mugFrame } from "../src/observe/pixel-mug.ts";
 
 const START = Date.parse("2026-12-20T22:00:00.000Z");
 function setup() {
@@ -138,7 +138,7 @@ test("the agent team shows only what the log says: who started, the failure, the
   assert.deepEqual([feed.scene().head, feed.scene().busy?.text], ["Planning a fix for A.py", "Asking the agent team"]);
   ev("agent.started", { ...team, agent: "scout", model: "groq:openai/gpt-oss-20b" });
   assert.match(text(feed), /Scout is working {2}groq:openai\/gpt-oss-20b/);
-  assert.equal(feed.scene().busy?.text, "Scout is working");
+  assert.equal(feed.scene().busy?.text, "The Scout is looking at the code");
   ev("agent.fallback", { ...team, agent: "scout", model: "groq:openai/gpt-oss-20b", next: "groq:openai/gpt-oss-120b", reason: "429 rate limit" });
   assert.match(text(feed), /Scout: groq:openai\/gpt-oss-20b didn’t answer, trying groq:openai\/gpt-oss-120b {2}429 rate limit/);
   assert.match(text(feed), /Scout is working {2}groq:openai\/gpt-oss-120b/, "the line shows the model that is asked now");
@@ -147,7 +147,7 @@ test("the agent team shows only what the log says: who started, the failure, the
   assert.equal(feed.scene().busy?.text, "Asking the agent team", "between two turns nobody is claimed to be working");
   ev("agent.handoff", { ...team, from: "scout", to: "planner", reason: "small local fix" });
   ev("agent.started", { ...team, agent: "planner", model: "groq:openai/gpt-oss-120b" });
-  assert.match(text(feed), /Scout handed over to Planner {2}small local fix[\s\S]*Planner is working/);
+  assert.match(text(feed), /Scout handed over to Planner {2}“small local fix”[\s\S]*Planner is working/);
   ev("agent.turn", { ...team, agent: "planner", model: "groq:openai/gpt-oss-120b", requests: 1, failedRequests: 0, durationMs: 900 });
   ev("agent.answer", { ...team, agent: "engineer", kind: "work_order", approach: "Remove the unused variable." });
   ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 4000 });
@@ -165,10 +165,10 @@ test("the verifier's doubt and a team that could not answer are said plainly; th
   ev("step.started", { ...attempt, step: "review" });
   assert.deepEqual([feed.scene().stage, feed.scene().head, feed.scene().busy?.text], [4, "Checking the fix in A.py", "Asking the agent team"]);
   ev("agent.started", { ...team, agent: "verifier", model: "groq:openai/gpt-oss-120b" });
-  assert.equal(feed.scene().busy?.text, "Verifier is working");
+  assert.equal(feed.scene().busy?.text, "The Verifier is checking the fix");
   ev("agent.turn", { ...team, agent: "verifier", model: "groq:openai/gpt-oss-120b", requests: 1, failedRequests: 0, durationMs: 800 });
   ev("agent.answer", { ...team, agent: "verifier", kind: "doubt", reasons: ["the early return hides an error", "no test covers it"] });
-  assert.match(text(feed), /The Verifier doubts the fix {2}the early return hides an error; no test covers it/);
+  assert.match(text(feed), /The Verifier doubts the fix {2}“the early return hides an error; no test covers it”/);
   ev("step.finished", { ...attempt, step: "review", ok: true, durationMs: 1000 });
   ev("step.started", { ...attempt, step: "decision" });
   const say = feed.scene().say;
@@ -220,6 +220,326 @@ test("the check list names the agent team", () => {
   const { feed } = setup();
   feed.onCheck({ name: "agent team", ok: true, detail: "the Groq models answer", fatal: false }, new Date(START).toISOString());
   assert.match(text(feed), /The agent team \(Scout, Planner, Engineer, Verifier\)/);
+});
+
+// ---------------------------------------------------------------------------- the team panel
+
+/** A feed on fix A, the team on, with helpers to say what the log says. */
+function teamSetup() {
+  const s = setup();
+  const say = (step: "triage" | "review") => (type: string, data: Record<string, unknown> = {}) => s.ev(type, { step, issue: "A", attempt: 1, ...data });
+  const row = (agent: string) => s.feed.team()!.rows.find((r) => r.agent === agent)!;
+  const start = (steps: string[] = ["triage"]) => {
+    s.ev("run.started", { deadline: "2026-12-21T04:00:00.000Z" });
+    s.ev("queue.ranked", { queued: [{ key: "A" }], deferred: 0 });
+    s.ev("attempt.started", { issue: "A", attempt: 1 });
+    for (const step of steps) s.ev("step.started", { ...attempt, step });
+  };
+  const turn = (agent: string, model = "groq:openai/gpt-oss-120b", over: Record<string, unknown> = {}) => ({ agent, model, requests: 1, failedRequests: 0, durationMs: 1100, ...over });
+  return { ...s, triage: say("triage"), review: say("review"), row, start, turn };
+}
+
+test("the team panel follows the events: who works, the model that really answered, a fallback, the handoff and why", () => {
+  const { feed, ev, triage, row, start, turn } = teamSetup();
+  start();
+  assert.equal(feed.team(), undefined, "nothing has started: no panel");
+  triage("agent.started", { agent: "scout", model: "groq:openai/gpt-oss-20b" });
+  assert.deepEqual(feed.team()!.rows.map((r) => [r.agent, r.state]), [["scout", "working"], ["planner", "idle"], ["engineer", "idle"], ["tirion", "idle"], ["verifier", "idle"]]);
+  assert.deepEqual([row("scout").model, row("scout").fallback], ["gpt-oss-20b", undefined]);
+  assert.deepEqual([feed.scene().mood, feed.scene().head], ["scout", "The Scout is looking at A.py"]);
+  const shown = text(feed, 120, 30);
+  assert.match(shown, /The Scout is looking at A\.py[\s\S]*Can this be fixed safely/);
+  assert.match(shown, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Scout {5}checking it’s safe to fix {2,}gpt-oss-20b {2,}0:00[\s\S]*○ Planner {3}waiting for the Scout[\s\S]*○ Engineer {2}waiting for a plan[\s\S]*○ Tirion {4}waiting for the work order[\s\S]*○ Verifier {2}waiting for something to check/);
+
+  triage("agent.fallback", { agent: "scout", model: "groq:openai/gpt-oss-20b", next: "groq:openai/gpt-oss-120b", reason: "429" });
+  assert.deepEqual([row("scout").state, row("scout").model, row("scout").fallback], ["working", "gpt-oss-120b", true], "the model asked now, and it is visible that it is a fallback");
+  assert.match(text(feed, 120, 30), /Scout {5}checking it’s safe to fix {2,}~gpt-oss-120b/, "a fallback is marked with ~, one column wide");
+  triage("agent.turn", turn("scout", "groq:openai/gpt-oss-120b", { requests: 2, failedRequests: 1 }));
+  assert.deepEqual([row("scout").state, row("scout").model, row("scout").tookMs], ["done", "gpt-oss-120b", 1100]);
+  assert.equal(feed.scene().busy?.text, "Asking the agent team", "between two turns nobody is shown at work");
+  triage("agent.handoff", { from: "scout", to: "planner", reason: "Two lines switch off the certificate check." });
+  assert.equal(row("scout").text, "passed it on");
+  assert.match(text(feed, 120, 30), /✓ Scout {5}passed it on {2,}~gpt-oss-120b {2,}1\.1s/);
+  assert.match(text(feed, 120, 30), /Scout → Planner {2}“Two lines switch off the certificate check\.”/);
+  assert.match(text(feed, 120, 30, true), /Scout handed over to Planner {2}“Two lines switch off the certificate check\.”/, "and the feed keeps it, with the reason in quotes");
+
+  triage("agent.started", { agent: "planner", model: "groq:openai/gpt-oss-120b" });
+  assert.deepEqual([feed.scene().mood, feed.scene().head], ["plan", "The Planner has it now"]);
+  triage("agent.turn", turn("planner"));
+  triage("agent.handoff", { from: "planner", to: "engineer", reason: "change two lines" });
+  triage("agent.started", { agent: "engineer", model: "groq:openai/gpt-oss-20b" });
+  assert.equal(feed.scene().mood, "write");
+  triage("agent.turn", turn("engineer", "groq:openai/gpt-oss-20b"));
+  triage("agent.answer", { agent: "engineer", kind: "work_order", approach: "Turn the check back on." });
+  assert.deepEqual([row("engineer").state, row("engineer").text], ["done", "work order is ready"]);
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 4000 });
+  assert.match(text(feed, 120, 30, true), /Work order: Turn the check back on\./);
+});
+
+test("Tirion's row follows the repair step and its event stream; the tests and the scan belong to nobody", () => {
+  const { runDir, feed, ev, triage, row, start, turn } = teamSetup();
+  start();
+  triage("agent.started", { agent: "scout", model: "groq:a" });
+  triage("agent.turn", turn("scout"));
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  assert.deepEqual([row("planner").state, row("planner").text], ["skipped", "not needed this time"], "an agent that was never asked is not left waiting");
+  const dir = join(runDir, "attempts", "A", "a1");
+  mkdirSync(dir, { recursive: true });
+  ev("step.started", { ...attempt, step: "repair" });
+  assert.deepEqual([row("tirion").state, row("tirion").text, row("tirion").model], ["working", "writing the fix", undefined]);
+  ev("tirion.started", { issue: "A", attempt: 1, provider: "claude-plan", model: "claude-sonnet-5-5" });
+  assert.equal(row("tirion").model, "sonnet-5-5", "the model the log names, without claude-");
+  assert.match(text(feed, 120, 30), /Tirion {4}writing the fix {2,}sonnet-5-5/);
+  assert.equal(feed.scene().mood, "code");
+  const call = (name: string, args: unknown) => `${JSON.stringify({ type: "tool_call_started", data: { name, arguments: args } })}\n`;
+  writeFileSync(join(dir, "tirion-events.jsonl"), call("read_slice", { path: "app/ssl_context.py" }));
+  feed.poll();
+  assert.equal(row("tirion").text, "reading ssl_context.py");
+  appendFileSync(join(dir, "tirion-events.jsonl"), call("apply_patch", { operations: [{ path: "app/ssl_context.py", search: "a", replace: "b" }] }));
+  feed.poll();
+  assert.equal(row("tirion").text, "editing ssl_context.py");
+  assert.match(text(feed, 120, 30), /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Tirion {4}editing ssl_context\.py/);
+  ev("step.finished", { ...attempt, step: "repair", ok: true, durationMs: 62_000 });
+  assert.deepEqual([row("tirion").state, row("tirion").tookMs, row("tirion").model], ["done", 62_000, "sonnet-5-5"]);
+  assert.equal(row("verifier").text, "waiting for something to check");
+  ev("step.started", { ...attempt, step: "tests" });
+  assert.equal(row("verifier").text, "waiting for the tests and the scan");
+  assert.equal(feed.scene().mood, "test", "the test tube, and nobody of the team works");
+  assert.deepEqual(feed.teamWorking(), []);
+  ev("step.finished", { ...attempt, step: "tests", ok: true, durationMs: 5000 });
+  ev("step.started", { ...attempt, step: "verify" });
+  assert.equal(row("verifier").text, "waiting for the tests and the scan");
+});
+
+test("a fix sent back shows Verifier → Planner with the reason, and the Planner works again", () => {
+  const { feed, ev, review, row, start, turn } = teamSetup();
+  start(["review"]);
+  review("agent.started", { agent: "verifier", model: "groq:openai/gpt-oss-120b" });
+  assert.deepEqual([feed.scene().mood, feed.scene().head], ["review", "The Verifier is checking A.py"]);
+  review("agent.turn", turn("verifier"));
+  review("agent.handoff", { from: "verifier", to: "planner", reason: "A test broke." });
+  assert.deepEqual([row("verifier").state, row("verifier").text], ["back", "sent it back"]);
+  assert.deepEqual([feed.scene().stage, feed.scene().head, feed.scene().say], [2, "The Verifier sent it back", "The Planner gets the reason and tries another way."]);
+  review("agent.started", { agent: "planner", model: "groq:openai/gpt-oss-120b" });
+  assert.deepEqual([row("planner").state, row("planner").tookMs], ["working", undefined]);
+  assert.match(text(feed, 120, 30), /← Verifier {2}sent it back[\s\S]*Verifier → Planner {2}“A test broke\.”/);
+  assert.equal(feed.scene().mood, "plan", "the mug still acts out whoever is at work");
+  assert.deepEqual([feed.scene().stage, feed.scene().head], [2, "The Verifier sent it back"], "and the stage is Plan while the Planner reworks it");
+  review("agent.turn", turn("planner"));
+  review("agent.handoff", { from: "planner", to: "engineer", reason: "change the marker only" });
+  review("agent.started", { agent: "engineer", model: "groq:a" });
+  review("agent.turn", turn("engineer", "groq:a"));
+  review("agent.answer", { agent: "engineer", kind: "rework", approach: "Another way." });
+  assert.equal(row("engineer").text, "new work order is ready");
+  assert.equal(row("verifier").state, "back", "the Verifier stays sent-back: it did not approve");
+  assert.equal(feed.scene().stage, 2);
+  ev("step.finished", { ...attempt, step: "review", ok: true, durationMs: 9000 });
+});
+
+test("after a fix is sent back, what the Engineer and Tirion did before no longer counts", () => {
+  const { feed, ev, triage, review, row, start, turn } = teamSetup();
+  start();
+  for (const agent of ["scout", "planner", "engineer"]) {
+    triage("agent.started", { agent, model: "groq:a" });
+    triage("agent.turn", turn(agent, "groq:a"));
+  }
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  ev("step.started", { ...attempt, step: "repair" });
+  ev("tirion.started", { model: "claude-sonnet-5-5" });
+  ev("step.finished", { ...attempt, step: "repair", ok: true, durationMs: 3000 });
+  assert.deepEqual([row("engineer").state, row("tirion").state], ["done", "done"]);
+  ev("step.started", { ...attempt, step: "review" });
+  review("agent.started", { agent: "verifier", model: "groq:a" });
+  review("agent.turn", turn("verifier", "groq:a"));
+  review("agent.handoff", { from: "verifier", to: "planner", reason: "A test broke." });
+  assert.deepEqual([row("engineer").state, row("engineer").text, row("engineer").model], ["idle", "waiting for the new plan", undefined]);
+  assert.deepEqual([row("tirion").state, row("tirion").text, row("tirion").model, row("tirion").tookMs], ["idle", "waiting for the next work order", undefined, undefined]);
+  assert.match(text(feed, 120, 30), /○ Engineer {2}waiting for the new plan[\s\S]*○ Tirion {4}waiting for the next work order/);
+});
+
+test("the last handoff: names in bold, red for the first 1.2 seconds and coffee after, the reason dim", () => {
+  const { feed, triage, start } = teamSetup();
+  start();
+  triage("agent.started", { agent: "scout", model: "groq:a" });
+  triage("agent.handoff", { from: "scout", to: "planner", reason: "small fix" });
+  const at = Date.parse(feed.team()!.handoff!.at);
+  const handoff = (now: number) => renderDashboard(feed, { columns: 120, rows: 30, frame: 5, now }).find((l) => l.replace(ANSI, "").includes("Scout → Planner"))!;
+  assert.ok(handoff(at + 500).includes(`${fg("red")}${"\x1b[1m"}Scout → Planner`));
+  assert.ok(handoff(at + 5000).includes(`${fg("coffee")}${"\x1b[1m"}Scout → Planner`));
+  assert.ok(handoff(at + 5000).includes(`${fg("dim")}“small fix”`));
+});
+
+test("model names get room from 66 columns on (claude-sonnet-5-5 whole), and are left out, never cut, below that", () => {
+  const { feed, ev, triage, review, start, turn } = teamSetup();
+  start();
+  triage("agent.started", { agent: "scout", model: "groq:openai/gpt-oss-20b" });
+  triage("agent.turn", turn("scout", "groq:openai/gpt-oss-20b"));
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  ev("step.started", { ...attempt, step: "review" });
+  review("agent.started", { agent: "verifier", model: "claude-code:claude-sonnet-5-5" });
+  for (const [columns, rows] of [[104, 30], [120, 30], [200, 60]] as const) assert.match(text(feed, columns, rows), /Verifier {2}checking the fix {2,}claude-sonnet-5-5 {2,}0:00/, `${columns}x${rows}`);
+  for (const [columns, rows] of [[103, 30], [80, 24], [78, 24]] as const) {
+    const plain = text(feed, columns, rows);
+    assert.doesNotMatch(plain, /(Scout|Verifier) {2,}[^\n]*(sonnet|gpt-oss|claude)/, `${columns}x${rows}: no model names on the rows, and none cut`);
+    assert.match(plain, /Verifier {2}checking the fix/);
+  }
+});
+
+test("at 80x24 no row of the panel is cut", () => {
+  const { feed, ev, triage, start, turn } = teamSetup();
+  start();
+  triage("agent.started", { agent: "scout", model: "groq:a" });
+  triage("agent.turn", turn("scout", "groq:a"));
+  triage("agent.handoff", { from: "scout", to: "planner", reason: "small fix" });
+  triage("agent.started", { agent: "planner", model: "groq:a" });
+  const planning = text(feed, 80, 24);
+  assert.match(planning, /Scout {5}passed it on/);
+  assert.match(planning, /Planner {3}working out the plan/);
+  assert.match(planning, /Tirion {4}waiting for the order/);
+  assert.match(planning, /Verifier {2}waiting for evidence/);
+  assert.doesNotMatch(planning, /(Scout|Planner|Engineer|Tirion|Verifier) {2,}[^\n]*…/, "the rows say it all");
+  triage("agent.turn", turn("planner", "groq:a"));
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  ev("step.started", { ...attempt, step: "tests" });
+  const checking = text(feed, 80, 24);
+  assert.match(checking, /Verifier {2}waiting for the tests/);
+  assert.doesNotMatch(checking, /(Scout|Planner|Engineer|Tirion|Verifier) {2,}[^\n]*…/);
+});
+
+test("doubt, a Scout that wants a person, and an unavailable team each show on their row, and unavailable is not a spinner", () => {
+  const a = teamSetup();
+  a.start(["review"]);
+  a.review("agent.started", { agent: "verifier", model: "groq:a" });
+  a.review("agent.turn", a.turn("verifier", "groq:a"));
+  a.review("agent.answer", { agent: "verifier", kind: "doubt", reasons: ["no test covers it"] });
+  assert.deepEqual([a.row("verifier").state, a.row("verifier").text], ["doubt", "doubts the fix"]);
+  assert.match(text(a.feed, 120, 30), /! Verifier {2}doubts the fix/);
+
+  const b = teamSetup();
+  b.start();
+  b.triage("agent.started", { agent: "scout", model: "groq:a" });
+  b.triage("agent.turn", b.turn("scout", "groq:a"));
+  b.triage("agent.answer", { agent: "scout", kind: "needs_person", reason: "design call" });
+  assert.deepEqual([b.row("scout").state, b.row("scout").text], ["doubt", "says a person should look"]);
+  assert.match(text(b.feed, 120, 30, true), /The Scout says a person should look at this {2}“design call”/);
+  b.ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  b.ev("step.finished", { ...attempt, step: "repair", skipped: "the Scout says a person should look at this" });
+  assert.equal(b.row("tirion").state, "skipped");
+
+  const c = teamSetup();
+  c.start();
+  c.triage("agent.started", { agent: "scout", model: "groq:a" });
+  c.triage("agent.turn", c.turn("scout", "groq:a", { failedRequests: 1 }));
+  c.triage("agent.unavailable", { reason: "every model failed" });
+  assert.deepEqual([c.row("scout").state, c.row("scout").text], ["down", "couldn’t get an answer"]);
+  assert.equal(c.feed.team()!.rows.filter((r) => r.state === "working").length, 0);
+  assert.doesNotMatch(text(c.feed, 120, 30), /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Scout/);
+
+  // The team is asked but no model can be: nothing started, and the row of whoever was to begin says so.
+  c.ev("attempt.started", { issue: "B", attempt: 1 });
+  c.ev("step.started", { scope: "attempt", issue: "B", attempt: 1, step: "review" });
+  c.ev("agent.unavailable", { step: "review", issue: "B", attempt: 1, reason: "all resting" });
+  assert.deepEqual([c.row("verifier").state, c.row("verifier").text], ["down", "not available right now"]);
+});
+
+test("a cut-off agent is shown as cut off after a resume, and asked again like any step", () => {
+  const { feed, ev, triage, row, start } = teamSetup();
+  start();
+  triage("agent.started", { agent: "scout", model: "groq:a" });
+  ev("run.resumed", { how: "crash", pausedAt: new Date(START).toISOString(), pausedForSeconds: 60, deadline: "2026-12-21T04:00:00.000Z" });
+  ev("attempt.resumed", { issue: "A", attempt: 1, alreadyDone: [] });
+  assert.deepEqual([row("scout").state, row("scout").text], ["cut", "cut off here"]);
+  assert.match(text(feed, 120, 30), /! Scout {5}cut off here/);
+  assert.deepEqual(feed.teamWorking(), [], "nobody is shown at work");
+  ev("step.started", { ...attempt, step: "triage" });
+  triage("agent.started", { agent: "scout", model: "groq:a" });
+  assert.equal(row("scout").state, "working");
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  assert.deepEqual([row("scout").state, row("scout").text], ["cut", "never reported back"], "a turn without an end does not spin on");
+});
+
+test("an old log or a team that is switched off has no panel, and a pause cuts the working agent", () => {
+  const old = teamSetup();
+  old.start();
+  // Before the live events there were only turns and handoffs, written together afterwards.
+  old.triage("agent.turn", old.turn("scout"));
+  old.triage("agent.handoff", { from: "scout", to: "planner", reason: "x" });
+  old.ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 100 });
+  assert.equal(old.feed.team(), undefined);
+  assert.doesNotMatch(text(old.feed, 120, 30), /waiting for a plan|Verifier {2}/);
+  const off = teamSetup();
+  off.start(["triage"]);
+  assert.equal(off.feed.team(), undefined);
+
+  const live = teamSetup();
+  live.start();
+  live.triage("agent.started", { agent: "planner", model: "groq:a" });
+  live.ev("run.paused", { by: "SIGINT", during: { step: "triage", issue: "A", runningForSeconds: 5 } });
+  assert.equal(live.row("planner").text, "paused here");
+  // Between fixes the screen is what it was.
+  live.ev("run.resumed", { how: "pause", pausedAt: new Date(START).toISOString(), pausedForSeconds: 5, deadline: "2026-12-21T04:00:00.000Z" });
+  live.ev("attempt.finished", { issue: "A", attempt: 1, verdict: "escalate", reasons: ["x"] });
+  assert.equal(live.feed.team(), undefined);
+});
+
+test("the panel and the mug are both there at 78x24, 80x24 and 120x30, and every size is exact with very long text", () => {
+  const { feed, triage, start, turn } = teamSetup();
+  start();
+  const long = "x".repeat(300);
+  triage("agent.started", { agent: "scout", model: `groq:org/${long}` });
+  triage("agent.fallback", { agent: "scout", model: `groq:org/${long}`, next: `groq:org/${long}2`, reason: long });
+  triage("agent.turn", turn("scout", `groq:org/${long}`, { requests: 2, failedRequests: 1 }));
+  triage("agent.handoff", { from: "scout", to: "planner", reason: `${long} \x1b[2J日本語` });
+  triage("agent.started", { agent: "planner", model: "groq:openai/gpt-oss-120b" });
+  for (const [columns, rows] of [[200, 60], [120, 30], [80, 24], [78, 24], [77, 24], [78, 23], [60, 20], [40, 12], [20, 5]] as const) {
+    const screen = renderDashboard(feed, { columns, rows, frame: 7, now: START });
+    assert.equal(screen.length, rows, `${columns}x${rows}`);
+    for (const line of screen) assert.equal(width(line), columns, `${columns}x${rows}`);
+    assert.ok(!screen.join("").includes("\x1b[2J"));
+    const plain = screen.join("\n").replace(ANSI, "");
+    const bigEnough = columns >= 78 && rows >= 24;
+    assert.equal(plain.includes("▀"), bigEnough, `${columns}x${rows}: the mug is there exactly from 78x24`);
+    if (bigEnough) {
+      assert.match(plain, /Scout/);
+      assert.match(plain, /Planner/);
+      assert.match(plain, /Verifier/);
+      assert.match(plain, /ctrl\+p pause/, "the keys keep their place");
+      assert.match(plain, /Nothing picked yet|left/, "and so does the score");
+    } else if (rows >= 12) {
+      assert.match(plain, /Planner is working|Scout and Planner/, `${columns}x${rows}: one line names who works now`);
+    }
+  }
+  // Tight: no model names; roomy: they are there.
+  assert.doesNotMatch(text(feed, 80, 24), /Scout {5}passed[^\n]*xxxx/, "tight: the model names go first");
+  assert.match(text(feed, 200, 60), /~x{5}/);
+});
+
+test("the mug's pose follows the real state: each agent at work, Tirion, the tests; the other moods stay", () => {
+  const { feed, ev, triage, review, start, turn } = teamSetup();
+  start();
+  const pose = (agent: string, mood: string, step: "triage" | "review" = "triage") => {
+    (step === "triage" ? triage : review)("agent.started", { agent, model: "groq:a" });
+    assert.equal(feed.scene().mood, mood, agent);
+    (step === "triage" ? triage : review)("agent.turn", turn(agent, "groq:a"));
+    assert.equal(feed.scene().mood, "think", "between two turns the mug does not act out a job nobody is doing");
+  };
+  pose("scout", "scout");
+  pose("planner", "plan");
+  pose("engineer", "write");
+  ev("step.finished", { ...attempt, step: "triage", ok: true, durationMs: 1 });
+  ev("step.started", { ...attempt, step: "repair" });
+  assert.equal(feed.scene().mood, "code");
+  ev("step.finished", { ...attempt, step: "repair", ok: true, durationMs: 1 });
+  for (const step of ["tests", "verify"]) {
+    ev("step.started", { ...attempt, step });
+    assert.equal(feed.scene().mood, "test", step);
+    ev("step.finished", { ...attempt, step, ok: true, durationMs: 1 });
+  }
+  ev("step.started", { ...attempt, step: "review" });
+  pose("verifier", "review", "review");
+  // The poses are really different drawings.
+  const drawings = new Set(["scout", "plan", "write", "review", "code", "test", "think"].map((m) => mugFrame(m as Mood, 4).join("")));
+  assert.equal(drawings.size, 7);
 });
 
 test("text from repos and tools cannot control the terminal", () => {

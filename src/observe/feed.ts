@@ -11,6 +11,9 @@ import { join } from "node:path";
 import { agentName } from "../agents/names.ts";
 import type { LedgerEntry } from "../evidence/ledger.ts";
 import { duringText, type AgentProgress, type During } from "../run/progress.ts";
+import { TeamBoard, type TeamPanel } from "./team-panel.ts";
+
+export type { TeamPanel, TeamRow } from "./team-panel.ts";
 
 export type Mood = "scan" | "think" | "code" | "test" | "happy" | "oops" | "sleep" | "scout" | "plan" | "write" | "review";
 export type Tone = "ok" | "bad" | "warn" | "text" | "dim" | "add" | "del" | "run";
@@ -141,6 +144,14 @@ const QUIET_STEP: Record<string, string> = {
 
 const KEPT = "already done, not repeating it";
 
+/** What the screen says while one agent of the team has its turn: the mug's pose, the headline, the comment, the spinner line. */
+const TEAM_SCENE: Record<string, { mood: Mood; head: (file: string) => string; say: string; busy: string }> = {
+  scout: { mood: "scout", head: (file) => `The Scout is looking at ${file}`, say: "Can this be fixed safely on its own? If not, a person gets it.", busy: "The Scout is looking at the code" },
+  planner: { mood: "plan", head: () => "The Planner has it now", say: "What to change, where, and what must stay the same.", busy: "The Planner is working out what to change" },
+  engineer: { mood: "write", head: () => "The Engineer is writing it down", say: "The plan becomes a work order Tirion can follow.", busy: "The Engineer is writing the work order" },
+  verifier: { mood: "review", head: (file) => `The Verifier is checking ${file}`, say: "A second look at the evidence. It can only be stricter, never approve.", busy: "The Verifier is checking the fix" }
+};
+
 const TAGGED = (item: FeedItem, step: string) => item.lines.find((l) => l.step === step && !l.nested);
 
 export class NightFeed {
@@ -165,6 +176,9 @@ export class NightFeed {
   private flash: { mood: Mood; head: string; say: string; until: number } | undefined;
   /** The agent of the team that has begun its turn and not ended it, as the log says. Nothing else is ever shown as working. */
   private teamNow: { agent: string; since: string } | undefined;
+  /** The team's rows for the fix that is going on. It exists only once the log has shown an agent start: an old log, or a team that is switched off, has none. */
+  private board: TeamBoard | undefined;
+  private teamSeen = false;
   private baselineRuns = 1;
   private repo = "your repo";
   private checking = false;
@@ -199,6 +213,7 @@ export class NightFeed {
   /** Marks what was running when the run died, so an old line does not keep spinning. */
   private cutOff(paused = false): void {
     this.teamNow = undefined;
+    this.board?.cutOff(paused);
     for (const item of this.items) {
       if (item.state === "run") item.state = "warn";
       for (const line of item.lines) {
@@ -263,7 +278,11 @@ export class NightFeed {
       case "tests.round_kept":
         if (this.current) this.current.lines.push({ tone: "ok", text: `Test round ${num(d.round)}: ${plural(num(d.total), "test")}`, note: KEPT });
         break;
+      case "tirion.started":
+        this.board?.tirionModel(clean(str(d.model)));
+        break;
       case "tirion.resumed": {
+        this.board?.tirionModel(clean(str(d.model)));
         const line = this.current && TAGGED(this.current, "repair");
         const b = (d.before ?? {}) as Partial<AgentProgress>;
         if (!line || !this.current) break;
@@ -345,6 +364,8 @@ export class NightFeed {
         const t = this.tally;
         this.attempt = { key, n, file };
         this.waiting = this.flash = undefined;
+        // A resumed fix keeps its rows (who was cut off stays visible until asked again); any other fix starts clean.
+        if (!(entry.type === "attempt.resumed" && this.board?.key === `${key}#${n}`)) this.board = this.teamSeen ? new TeamBoard(`${key}#${n}`) : undefined;
         const item = this.open(`attempt:${key}#${n}`, at, `Fix ${Math.min(t.total, t.total - t.left + 1)} of ${t.total}${entry.type === "attempt.resumed" ? ", continued" : ""}: ${file}${info?.line ? `:${info.line}` : ""}${n > 1 ? ` (try ${n})` : ""}`);
         if (info?.message) item.lines.push({ tone: "text", text: clean(info.message) });
         if (entry.type === "attempt.resumed") this.kept(item, d.alreadyDone);
@@ -408,6 +429,7 @@ export class NightFeed {
 
   private stepStarted(d: Data, at: string): void {
     const step = str(d.step);
+    if (step === "repair") this.board?.tirionStarted(at);
     if (d.scope === "setup") {
       const key = `setup:${str(d.epoch)}`;
       if (this.current?.key !== key) this.current = this.open(key, at, this.pinnedOnce ? "Taking another look at the code" : `Getting to know ${this.repo}`);
@@ -435,10 +457,14 @@ export class NightFeed {
     };
     switch (type) {
       case "agent.started":
+        this.teamSeen = true;
+        if (!this.board && this.attempt) this.board = new TeamBoard(`${this.attempt.key}#${this.attempt.n}`);
+        this.board?.started(agent, clean(str(d.model)), at);
         this.teamNow = { agent, since: at };
         item?.lines.push({ tone: "run", text: `${name} is working`, note: clean(str(d.model)), step: `agent:${agent}` });
         break;
       case "agent.fallback": {
+        this.board?.fallback(agent, clean(str(d.model)), d.next ? clean(str(d.next)) : undefined);
         const line = running(agent);
         if (line && d.next) line.note = clean(str(d.next));
         item?.lines.push({ tone: "warn", text: `${name}: ${clean(str(d.model))} didn’t answer, ${d.next ? `trying ${clean(str(d.next))}` : "no other model left"}`, note: clean(str(d.reason)).slice(0, 120) });
@@ -447,27 +473,34 @@ export class NightFeed {
       case "agent.turn": {
         if (this.teamNow?.agent === agent) this.teamNow = undefined;
         const answered = num(d.failedRequests) < num(d.requests);
+        this.board?.turn(agent, clean(str(d.model)), num(d.requests), num(d.failedRequests), num(d.durationMs));
         const done: FeedLine = { tone: answered ? "dim" : "warn", text: `${name} ${answered ? "answered" : "got no answer"}`, note: `${clean(str(d.model))}, ${took(num(d.durationMs))}`, detail: true, step: `agent:${agent}` };
         const line = running(agent);
         if (line) Object.assign(line, done);
         else item?.lines.push(done);
         break;
       }
-      case "agent.handoff":
-        item?.lines.push({ tone: "text", text: `${agentName(str(d.from))} handed over to ${agentName(str(d.to))}`, note: clean(str(d.reason)).slice(0, 160) });
+      case "agent.handoff": {
+        const reason = clean(str(d.reason)).slice(0, 160);
+        this.board?.handoff(str(d.from), str(d.to), reason, at);
+        item?.lines.push({ tone: "text", text: `${agentName(str(d.from))} handed over to ${agentName(str(d.to))}`, ...(reason ? { note: `“${reason}”` } : {}) });
         break;
+      }
       case "agent.answer": {
         this.teamNow = undefined;
-        const reasons = clean(Array.isArray(d.reasons) ? d.reasons.map(String).filter(Boolean).join("; ") : "");
+        this.board?.answer(agent, str(d.kind));
+        const said = clean(Array.isArray(d.reasons) ? d.reasons.map(String).filter(Boolean).join("; ") : "");
+        const reasons = said ? `“${said}”` : "";
         if (d.kind === "work_order") item?.lines.push({ tone: "ok", text: `Work order: ${clean(str(d.approach))}` });
         else if (d.kind === "rework") item?.lines.push({ tone: "warn", text: `The Verifier asked for a new work order: ${clean(str(d.approach))}` });
-        else if (d.kind === "needs_person") item?.lines.push({ tone: "warn", text: `The ${name} says a person should look at this`, note: clean(str(d.reason)) });
+        else if (d.kind === "needs_person") item?.lines.push({ tone: "warn", text: `The ${name} says a person should look at this`, note: `“${clean(str(d.reason))}”` });
         else if (d.kind === "confirm") item?.lines.push({ tone: "text", text: "The Verifier has nothing to object to", ...(reasons ? { note: reasons } : {}) });
         else if (d.kind === "doubt") item?.lines.push({ tone: "warn", text: "The Verifier doubts the fix", ...(reasons ? { note: reasons } : {}) });
         break;
       }
       case "agent.unavailable":
         this.teamNow = undefined;
+        this.board?.unavailable(str(d.step));
         item?.lines.push({ tone: "warn", text: "The agent team couldn’t help this time", note: clean(str(d.reason)).slice(0, 160) });
         break;
     }
@@ -487,6 +520,7 @@ export class NightFeed {
     const step = str(d.step);
     this.poll();
     if (this.active?.step === step) this.active = undefined;
+    this.board?.stepOver(step, { ...(d.skipped ? { skipped: true } : {}), ...(d.ok === false ? { ok: false } : {}), durationMs: num(d.durationMs) });
     const item = this.current;
     if (!item) return;
     if (step === "triage" || step === "review") this.settleTeam(item);
@@ -558,10 +592,24 @@ export class NightFeed {
       item?.lines.push({ tone: "warn", text: verdict === "provider_retry" ? "The model wasn’t available, this try doesn’t count" : "Not good enough, I’ll try again", note: reasons });
       this.flash = { mood: "oops", head: verdict === "provider_retry" ? "The model wasn’t available" : "Not good enough yet", say: verdict === "provider_retry" ? "I’ll use another one, or wait until it’s back." : "I’ll have another go, knowing what went wrong.", until };
     }
-    this.active = this.attempt = undefined;
+    this.active = this.attempt = this.teamNow = undefined;
   }
 
   // ------------------------------------------------------------------------------ the scene
+
+  /**
+   * The team's rows, during a fix that has them: not between fixes, not for a team that is switched off
+   * or an old log (no agent ever started there), and not once the night is over.
+   */
+  team(): TeamPanel | undefined {
+    if (!this.board || !this.attempt || this.finished) return undefined;
+    return this.board.snapshot(["scope", "diff", "tests", "verify"].includes(this.active?.step ?? ""));
+  }
+
+  /** The agents that are at work, as the log says; for a terminal too small for the panel. */
+  teamWorking(): string[] {
+    return this.attempt && !this.finished ? (this.board?.working().map((r) => r.name) ?? []) : [];
+  }
 
   scene(): Scene {
     const now = this.now();
@@ -584,10 +632,17 @@ export class NightFeed {
       const file = base(this.attempt.file);
       const again = this.current?.title.includes(", continued") ?? false;
       const message = clean(this.issue(this.attempt.key)?.message ?? "One small, bounded change.");
-      // While the team is asked, the spinner names the agent the log says is at work, and only that one.
-      const team = (fallback: string) => (this.active ? { busy: { text: this.teamNow ? `${agentName(this.teamNow.agent)} is working` : fallback, since: this.teamNow?.since ?? this.active.since } } : {});
+      // While the team is asked, the headline, the mug and the spinner follow the agent the log says is at work, and only that one.
+      // A fix the Verifier sent back: the stage is Plan again while the Planner and the Engineer rework it. The mug still acts out whoever is at work.
+      if (step === "review" && this.active && this.board?.sentBack()) {
+        const who = this.teamNow ? TEAM_SCENE[this.teamNow.agent] : undefined;
+        return { stage: 2, mood: who?.mood ?? "think", head: "The Verifier sent it back", say: "The Planner gets the reason and tries another way.", busy: { text: who?.busy ?? "Asking the agent team", since: this.teamNow?.since ?? this.active.since } };
+      }
+      const at = this.teamNow && this.active && ["triage", "review"].includes(step) ? TEAM_SCENE[this.teamNow.agent] : undefined;
+      if (at && this.teamNow) return { stage: step === "triage" ? 2 : 4, mood: at.mood, head: at.head(file), say: at.say, busy: { text: at.busy, since: this.teamNow.since } };
+      const team = (fallback: string) => (this.active ? { busy: { text: fallback, since: this.active.since } } : {});
       if (["worktree", "plan", "triage"].includes(step)) return { stage: 2, mood: "think", head: `Planning a fix for ${file}`, say: "Which files, how big, and what counts as fixed. Decided before any code changes.", ...(step === "triage" ? team("Asking the agent team") : busy("Planning")) };
-      if (["diff", "scope", "tests", "verify", "review"].includes(step)) return { stage: 4, mood: "test", head: `Checking the fix in ${file}`, say: "Your tests, then a fresh SonarQube scan. The agent doesn’t get to grade its own work.", ...(step === "review" ? team("Asking the agent team") : busy(step === "verify" ? "Waiting for SonarQube" : step === "tests" ? "Running your tests" : "Reading the change")) };
+      if (["diff", "scope", "tests", "verify", "review"].includes(step)) return { stage: 4, mood: step === "review" ? "think" : "test", head: `Checking the fix in ${file}`, say: "Your tests, then a fresh SonarQube scan. The agent doesn’t get to grade its own work.", ...(step === "review" ? team("Asking the agent team") : busy(step === "verify" ? "Waiting for SonarQube" : step === "tests" ? "Running your tests" : "Reading the change")) };
       if (["decision", "commit", "push", "pr"].includes(step)) return { stage: 5, mood: "test", head: `Deciding on ${file}`, say: "Fixed rules look at the evidence. The Verifier can only make the verdict stricter, never approve.", ...busy(step === "pr" ? "Opening the pull request" : "Deciding") };
       return { stage: 3, mood: "code", head: `${again ? "Back to fixing" : "Fixing"} ${file}`, say: message, ...busy("Tirion is writing the fix") };
     }
@@ -665,6 +720,10 @@ export class NightFeed {
     if (event.type !== "tool_call_started") return;
     const a = (d.arguments ?? {}) as Data;
     const name = str(d.name);
+    // The team panel's Tirion row says what its event stream shows, no more.
+    const first = (a.operations as Data[] | undefined)?.[0];
+    const file = clean(base(str(a.path ?? first?.path)));
+    this.board?.tirionDoing(name === "read_slice" ? (file ? `reading ${file}` : "reading the code") : name === "grep" ? "searching the code" : name === "shell" ? "running a command" : name === "apply_patch" || name === "write_file" ? (file ? `editing ${file}` : "editing") : "working on it");
     if (name === "read_slice") push({ tone: "text", text: `Read ${clean(base(str(a.path)))}`, ...(a.start_line ? { note: `lines ${num(a.start_line)} to ${num(a.end_line)}` } : {}) });
     else if (name === "grep") push({ tone: "text", text: `Search “${clean(str(a.pattern)).slice(0, 60)}”`, note: clean(str(a.path)) });
     else if (name === "shell") push({ tone: "text", text: `Run ${shortCommand(clean(str(a.command)))}` });

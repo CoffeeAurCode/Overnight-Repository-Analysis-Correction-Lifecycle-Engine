@@ -27,11 +27,11 @@ flowchart TD
 ```
 
 1. **Discover.** Scans the current head of the base branch with SonarQube, waits for the analysis, and pins that commit. Every repair starts from exactly that commit, so issue line numbers stay correct.
-2. **Prioritise.** Scores each issue as `impact × verifiability ÷ risk`. Impact comes from severity and the kind of issue (security, reliability, maintainability), verifiability from test coverage, and risk from Sonar's effort estimate and how many files and lines are involved. Issues that are too big are deferred with a written reason. Issues that appeared in the last few days get a boost, so fresh regressions go first.
+2. **Prioritise.** Scores each issue as `impact × verifiability ÷ risk`. Impact comes from severity and the kind of issue (security, reliability, maintainability), verifiability from test coverage, and risk from Sonar's effort estimate and how many files and lines are involved. Issues that are too big are deferred with a written reason, and so are issues that already have an open pull request from an earlier run, so a night never piles a second PR onto one that is still waiting for you. Issues that appeared in the last few days get a boost, so fresh regressions go first.
 3. **Plan.** Turns one issue into a bounded task. It lists the files the repair may touch, including the other files on a security issue's data path, plus machine-checkable acceptance criteria, all fixed before the agent starts.
 4. **Repair.** Runs Tirion headlessly in its own git worktree, with a sandboxed shell, no permission prompts, a model-request cap and a timeout.
 5. **Verify.** Runs the test suite, checks the diff against the plan, and re-analyses the change with SonarQube.
-6. **Decide.** A fixed policy maps the evidence to accept, retry, reject or escalate. What the agent says about its own fix is recorded but never used.
+6. **Decide.** A fixed policy maps the evidence to accept, retry, reject or escalate. What the repair agent says about its own fix is recorded but never used. The Verifier of the [agent team](#the-agent-team) can only make the verdict stricter.
 7. **Report.** Writes `report.md` and `report.html` in three sections: verified fixes with open PRs, failed or rejected repairs, and work left for a human.
 
 The run checks the base branch again every 20 minutes. If new commits have landed, it pins and scans the new commit, and its fresh issues join the queue.
@@ -43,6 +43,25 @@ The run checks the base branch again every 20 minutes. If new commits have lande
 ### The repair agent never approves itself
 
 Decide is plain TypeScript over evidence (`src/pipeline/decide.ts`). A fix counts only if SonarQube no longer reports it, no new issue appeared, no test newly fails, and the diff stayed inside its planned files and line budget. Test files are protected, so the agent can't fix a bug by editing the test that catches it.
+
+### The agent team
+
+Before and after Tirion, four small agents (Omega agents that hand work to each other) take a look. None of them changes code, and none of them decides.
+
+| Agent | Job |
+|---|---|
+| **Scout** | Looks at the issue and the code around it: safe to fix on its own, or should a person look? |
+| **Planner** | Works out what to change, where, and what must stay the same. |
+| **Engineer** | Writes that down as a work order for Tirion, limited to the files the plan allows. |
+| **Verifier** | After the checks, gives a second opinion on the diff and the evidence. |
+
+**Tirion** still makes the change. The Scout, Planner and Engineer run before it; the Verifier runs after the tests and the scan. If the Verifier sends a failed fix back, the Planner and the Engineer write a new work order for the next try.
+
+- **Free by default.** The first three run on Groq's free tier (`GROQ_API_KEY` in `.env`), with each agent falling back to the next model in its chain when one is rate limited. The Verifier can instead run on Claude through your own signed-in `claude` program: put a `claude-code:` model first in `agents.models.verifier`. Without a key, or when every model is down, the team says so and the run goes on exactly as it would without it. `agents.enabled: false` switches it off.
+- **The Verifier can only be stricter.** It can turn an accept into "a person should look at this", never the other way round. Only the fixed policy can accept a fix.
+- **It misses bad fixes.** A model that reads a diff is one more pair of eyes, not a proof. Read every pull request.
+
+Everything the team does is written to the evidence log as it happens, and the report and each pull request say, for every fix, who planned it, what the Verifier said and on which model.
 
 ### Verification works on SonarQube Cloud's Free plan
 
@@ -135,7 +154,7 @@ node bin/oracle.mjs doctor
 node bin/oracle.mjs run
 ```
 
-The terminal turns into a live dashboard. The mug on top shows what kind of work is going on (searching, thinking, coding, checking, on a break), with one plain sentence about it. Below it, every step appears as it happens: the start-up checks, test progress, the files the agent reads, and its edits as a diff. The score stays at the bottom.
+The terminal turns into a live dashboard. The mug on top acts out what is going on (the Scout searching, the Planner at a board, the Engineer writing, the Verifier with a checklist, Tirion typing, a test tube while the tests and the scan run, or asleep on a break), with one plain sentence about it. During a fix, the team panel next to the mug shows who is working, on which model, for how long, and the last handoff with its reason. Below it, every step appears as it happens: the start-up checks, test progress, the files the agent reads, and its edits as a diff. The score stays at the bottom. The mug needs a terminal of at least 78 columns and 24 rows; smaller ones get one line naming who is working.
 
 | Key | What it does |
 |---|---|
@@ -204,6 +223,7 @@ Repairs are spaced over the run (`duration / maxRepairs / 2` seconds apart, unle
 bin/oracle.mjs        the `oracle` command
 src/run/              the night: driver, durable steps, re-sync, state
 src/pipeline/         prioritise, plan, decide (deterministic, no model)
+src/agents/           the agent team: Scout, Planner, Engineer, Verifier
 src/repair/           the headless Tirion contract and provider tiers
 src/sonar/            scanner, analysis polling, Web API client
 src/verify/           test reports, diff bounds, SonarQube comparison

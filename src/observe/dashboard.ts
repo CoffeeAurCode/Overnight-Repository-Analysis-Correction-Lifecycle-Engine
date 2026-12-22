@@ -5,7 +5,9 @@
 // Only rows that changed are written, which keeps an all-night run light and free of flicker.
 
 import { relative } from "node:path";
-import type { FeedItem, FeedLine, NightFeed, Tone } from "./feed.ts";
+import { agentName } from "../agents/names.ts";
+import type { FeedItem, FeedLine, NightFeed, TeamRow, Tone } from "./feed.ts";
+import { compactText, type TeamHandoff } from "./team-panel.ts";
 import { STAGES } from "./feed.ts";
 import { bg, fg, MUG_ROWS, MUG_WIDTH, mugFrame, type Color } from "./pixel-mug.ts";
 
@@ -97,6 +99,39 @@ function drawLine(line: FeedLine, w: number, first: boolean, frame: number): str
   return `${lead}${spin}${fg(line.tone === "ok" ? "cream" : line.nested && line.tone === "text" ? "dim" : color)}${text}${tail}`;
 }
 
+const SHORT_TIME = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}:${String(Math.floor((ms % 60_000) / 1000)).padStart(2, "0")}` : `${(ms / 1000).toFixed(1)}s`);
+
+const ROW_MARK: Record<TeamRow["state"], [Color, string]> = {
+  idle: ["faint", "○"], working: ["red", ""], done: ["green", "✓"], back: ["amber", "←"], doubt: ["amber", "!"], down: ["red", "✗"], cut: ["amber", "!"], skipped: ["faint", "–"]
+};
+
+/**
+ * One row of the team panel, exactly `w` columns wide at most. Model names have their own column from 66 columns
+ * on (wide enough for `claude-sonnet-5-5`); with less room they are left out, never cut. The marks are one column
+ * wide everywhere (`←` and `~`, not `↩` and `↪`, which many terminals draw double).
+ */
+function teamRow(row: TeamRow, w: number, frame: number, now: number): string {
+  const [color, mark] = ROW_MARK[row.state];
+  const lead = `${fg(color)}${row.state === "working" ? SPINNER[frame % 10] : mark} ${fg(row.state === "idle" || row.state === "skipped" ? "muted" : "cream")}${pad(row.name, 9)} `;
+  const time = row.state === "working" ? elapsed(Math.max(0, now - Date.parse(row.since ?? ""))) : row.tookMs !== undefined ? SHORT_TIME(row.tookMs) : "";
+  const timeCol = `  ${pad(time, 5)}`;
+  const model = row.model ? `${row.fallback ? "~" : ""}${row.model}` : "";
+  const modelCol = 19;
+  const withModel = w >= 66;
+  const text = (room: number) => `${fg(row.state === "idle" || row.state === "skipped" ? "faint" : row.state === "working" ? "cream" : row.state === "done" ? "dim" : color)}${pad(cut(width(row.text) > room ? compactText(row.text) : row.text, room), room)}`;
+  const room = Math.max(4, w - 12 - 7 - (withModel ? modelCol : 0));
+  const modelText = withModel ? `${fg(row.fallback ? "amber" : "muted")}${pad(cut(model, modelCol - 1), modelCol)}` : "";
+  return cutStyled(`${lead}${text(room)}${modelText}${fg("muted")}${timeCol}`, w);
+}
+
+/** The last handoff: the names in bold, red while it is fresh (1.2 s) and coffee after that, the reason dim. */
+function teamHandoff(h: TeamHandoff, w: number, now: number): string {
+  const head = cut(`${agentName(h.from)} → ${agentName(h.to)}`, w);
+  const room = w - width(head) - 2;
+  const reason = h.reason && room > 6 ? `  ${fg("dim")}${cut(`“${h.reason}”`, room)}` : "";
+  return `${fg(now - Date.parse(h.at) < 1200 ? "red" : "coffee")}${bold(head)}${reason}`;
+}
+
 function feedRows(feed: NightFeed, w: number, options: ViewOptions): string[] {
   const out: string[] = [];
   for (const item of feed.items) {
@@ -127,21 +162,45 @@ export function renderDashboard(feed: NightFeed, options: ViewOptions): string[]
   const tag = w > 74 ? `${fg("dim")}  fixes code problems while you sleep` : "";
   L.push(pad(title + tag, w - width(right)) + fg("dim") + right);
 
-  const big = w >= 74 && rows >= 28;
+  // The mug never gives way to the team: it is there from 78 columns and 24 rows.
+  const big = columns >= 78 && rows >= 24;
   const tw = big ? w - MUG_WIDTH - 4 : w;
   const stages = STAGES.map((name, i) => (i < scene.stage ? `${fg("cream")}● ${name}` : i === scene.stage ? `${fg("red")}${scene.busy ? SPINNER[frame % 10] : "◆"} ${bold(name)}` : `${fg("faint")}○ ${name}`));
+  const team = feed.team();
+  const stageRows = tw >= 66 ? [stages.join("  ")] : [stages.slice(0, 4).join("  "), stages.slice(4).join("  ")];
   const talk = [
     ...wrap(scene.head, tw, 2).map((l) => fg("cream") + bold(l)),
     ...(big ? [""] : []),
     ...wrap(scene.say, Math.min(tw, 66), big ? 3 : 2).map((l) => fg("dim") + l),
     "",
-    ...(tw >= 66 ? [stages.join("  ")] : [stages.slice(0, 4).join("  "), stages.slice(4).join("  ")])
+    ...stageRows
   ];
+  // During a fix with a team: headline, comment, stages, the five rows and the last handoff, in the mug's 14 rows.
+  const panel = big && team ? [
+    fg("cream") + bold(cut(scene.head, tw)),
+    fg("dim") + cut(scene.say, tw),
+    "",
+    // Tight: only the stage that is on keeps its name.
+    cutStyled(tw >= 58 ? stages.join("  ") : STAGES.map((name, i) => (i === scene.stage ? stages[i]! : stages[i]!.slice(0, stages[i]!.indexOf(" ") + 1).trimEnd())).join(" "), tw),
+    "",
+    ...team.rows.map((row) => teamRow(row, tw, frame, now)),
+    "",
+    ...(team.handoff ? [teamHandoff(team.handoff, tw, now)] : [])
+  ] : undefined;
   if (big) {
     const mug = mugFrame(scene.mood, frame);
-    const top = Math.max(0, Math.floor((MUG_ROWS - talk.length) / 2) + 1);
-    mug.forEach((line, i) => L.push(pad(line, MUG_WIDTH + 4) + (talk[i - top] ?? "")));
-  } else L.push("", ...talk);
+    const shown = panel ?? talk;
+    const top = panel ? 1 : Math.max(0, Math.floor((MUG_ROWS - talk.length) / 2) + 1);
+    mug.forEach((line, i) => L.push(pad(line, MUG_WIDTH + 4) + (shown[i - top] ?? "")));
+  } else {
+    // No mug and no panel: one line says who is at work, and the score and the keys keep their place.
+    const working = feed.teamWorking();
+    const who = working.length > 0 ? [`${fg("cream")}${cut(`${working.join(" and ")} ${working.length > 1 ? "are" : "is"} working`, tw)}`] : [];
+    const budget = Math.max(2, rows - 4 - 3);
+    const small = [...wrap(scene.head, tw, 1).map((l) => fg("cream") + bold(l)), ...who, ...stageRows, ...wrap(scene.say, Math.min(tw, 66), 2).map((l) => fg("dim") + l)];
+    const compact = rows < 20 || who.length > 0 ? small : talk;
+    L.push(...(rows < 20 ? [] : [""]), ...compact.slice(0, budget));
+  }
   L.push(`${fg("faint")}${"─".repeat(w)}`);
 
   // pinned bottom: spinner line, rule, score, keys
