@@ -1,7 +1,7 @@
 // Child process for the crash and pause tests: starts a run in which one step never returns, so it
 // can be killed (or can pause itself) in the middle of that step: "repair" (Tirion), "baseline-scan"
 // (setup, after the tests), "round-2" (the second baseline test run), or "verify" (the scan that
-// checks a finished repair). With a second argument "pause" it is paused there.
+// checks a finished repair), or "team" (the planning team, after its first agent started). With a second argument "pause" it is paused there.
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startRun } from "../../src/run/driver.ts";
@@ -18,6 +18,13 @@ const hang = async () => {
   if (pause) setTimeout(() => pauseRun("Ctrl+P"), 50);
   await new Promise(() => setInterval(() => undefined, 1000));
 };
+// "team": the planning team's Scout has started its turn and the call never ends: the crash comes in the middle of `triage`.
+if (mode === "team") {
+  world.ports.team.prepare = async (_finding, onEvent) => {
+    await onEvent?.({ type: "agent.started", agent: "scout", model: "groq:test/scout" });
+    return hang().then(() => ({ kind: "unavailable" as const, reason: "unreachable", trace: traceOf([]) }));
+  };
+}
 // "triage": the planning team answers with a work order, and Tirion hangs right after it: the crash comes after `triage` is journaled.
 if (mode === "triage") world.ports.team.prepare = async (finding) => ({ kind: "work_order", order: ORDER, trace: traceOf(["scout", "planner", "engineer"]) });
 const { scan, tests, tirion } = world.ports;

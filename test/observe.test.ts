@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,7 @@ import type { LedgerEntry } from "../src/evidence/ledger.ts";
 import { describeEvent } from "../src/observe/describe.ts";
 import { computeMetrics } from "../src/observe/metrics.ts";
 import { liveness, renderStatusText, RunObserver } from "../src/observe/observer.ts";
+import { agentProgress, duringText } from "../src/run/progress.ts";
 
 let seq = 0;
 const ev = (type: string, at: string, data: Record<string, unknown> = {}): LedgerEntry =>
@@ -58,6 +59,48 @@ test("a run that was stopped hard says so, instead of staying on \"stopping\"", 
   const status = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
   assert.equal(status.phase, "stopped");
   assert.equal(liveness(status, new Date("2026-12-21T22:00:00.000Z")).stalled, false);
+});
+
+test("every agent event has a plain line, and a log from before the live events (only turns, or nothing) still reads", () => {
+  const line = (type: string, data: Record<string, unknown>) => describeEvent(ev(type, "2026-12-20T22:00:00.000Z", data));
+  assert.equal(line("agent.started", { agent: "scout", model: "groq:a" }), "  Scout starts on groq:a");
+  assert.equal(line("agent.fallback", { agent: "planner", model: "groq:a", next: "groq:b", reason: "429 rate limit" }), "  ⚠ Planner: groq:a failed (429 rate limit); asking groq:b");
+  assert.match(line("agent.fallback", { agent: "planner", model: "groq:b", reason: "down" })!, /no other model to ask/);
+  assert.equal(line("agent.turn", { agent: "engineer", model: "groq:b", requests: 2, failedRequests: 1, totalTokens: 120, durationMs: 2500 }), "  Engineer answered on groq:b (2 requests, 1 failed, 120 tokens, 2.5 s)");
+  assert.match(line("agent.turn", { agent: "scout", model: "groq:b", requests: 1, failedRequests: 1, totalTokens: 0, durationMs: 100 })!, /Scout got no answer/);
+  assert.equal(line("agent.handoff", { from: "scout", to: "planner", reason: "small local fix" }), "  Scout hands over to Planner: small local fix");
+  assert.equal(line("agent.answer", { agent: "engineer", kind: "work_order", approach: "Remove the unused variable." }), "  Work order: Remove the unused variable.");
+  assert.equal(line("agent.answer", { agent: "verifier", kind: "doubt", reasons: ["a", "b"] }), "  The Verifier doubts the fix: a; b");
+  assert.equal(line("agent.answer", { agent: "verifier", kind: "confirm", reasons: [] }), "  The Verifier has nothing to object to");
+  assert.match(line("agent.answer", { agent: "engineer", kind: "rework", approach: "Another way." })!, /asks for a new work order: Another way\./);
+  assert.match(line("agent.answer", { agent: "scout", kind: "needs_person", reason: "design call" })!, /Scout says a person should look at this: design call/);
+  assert.match(line("agent.unavailable", { reason: "every model failed" })!, /could not answer: every model failed/);
+  assert.equal(line("agent.answer", { agent: "x", kind: "something new" }), undefined, "a kind this version does not know is left out, not guessed");
+});
+
+test("write_file counts as an edit, with its file, and one that never finished is a half-made edit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-obs-"));
+  const file = join(dir, "tirion-events.jsonl");
+  const lines: string[] = [];
+  let id = 0;
+  const call = (name: string, args: unknown, status: string | null = "Success") => {
+    lines.push(JSON.stringify({ type: "tool_call_started", data: { call_id: String(++id), name, arguments: args } }));
+    if (status) lines.push(JSON.stringify({ type: "tool_call_completed", data: { call_id: String(id), status } }));
+  };
+  call("read_slice", { path: "app/A.py" });
+  call("write_file", { path: "app/new.py", content: "x = 1\n" });
+  call("apply_patch", { operations: [{ path: "app/A.py", search: "a", replace: "b" }, { path: "app/B.py", search: "a", replace: "b" }] });
+  call("write_file", { path: "app/failed.py", content: "" }, "Error");
+  writeFileSync(file, `${lines.join("\n")}\n`);
+  assert.deepEqual(agentProgress(file), { reads: 1, edits: 2, files: ["app/new.py", "app/A.py", "app/B.py"] });
+  lines.length = 0;
+  call("write_file", { path: "app/half.py", content: "x" }, null);
+  writeFileSync(file, `${lines.join("\n")}\n`);
+  const half = agentProgress(file);
+  assert.equal(half.midEdit, true);
+  assert.match(duringText({ step: "repair", runningForSeconds: 5, agent: { reads: 1, edits: 2, files: [], midEdit: true } }), /made 2 edits, was in the middle of another edit/);
+  assert.match(duringText({ step: "triage", runningForSeconds: 5 }), /agent team was working out a plan/);
+  assert.match(duringText({ step: "review", runningForSeconds: 5 }), /agent team was reviewing the fix/);
 });
 
 test("metrics come from the log alone; noisy events stay off the console", () => {

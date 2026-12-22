@@ -9,6 +9,7 @@ import type { LedgerVerification } from "../evidence/ledger.ts";
 import type { RunMetrics } from "../observe/metrics.ts";
 import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
+import { attemptTeamNotes } from "./team.ts";
 
 export interface ReportInput {
   state: RunState;
@@ -112,6 +113,7 @@ export function renderMarkdown(input: ReportInput): string {
     if (pr) L.push(`- **Pull request:** ${pr.url} (opened ${pr.createdAt}, ${pr.finalState === "ready" ? "ready for review" : pr.finalState ?? "open"})`);
     L.push(`- **Change:** ${a.evidence?.diff ? `${a.evidence.diff.files.map((f) => `\`${f}\``).join(", ")}, +${a.evidence.diff.added} −${a.evidence.diff.removed}` : "?"} · attempt ${a.n} on ${a.tier ?? "?"}${a.model ? ` (${a.model})` : ""}`);
     L.push(`- **Evidence:** ${evidenceLine(a)}`);
+    if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team:** ${attemptTeamNotes(a).join(" ")}`);
     L.push(`- **Evidence folder:** \`${a.evidenceDir}\``, "");
   }
 
@@ -120,7 +122,10 @@ export function renderMarkdown(input: ReportInput): string {
   for (const item of m.failed) {
     L.push(`### ${item.rule}: ${item.message}`, "");
     L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})`);
-    for (const a of item.attempts) L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)}`);
+    for (const a of item.attempts) {
+      L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)}`);
+      if (attemptTeamNotes(a).length > 0) L.push(`  - Agent team: ${attemptTeamNotes(a).join(" ")}`);
+    }
     L.push("");
   }
 
@@ -133,6 +138,7 @@ export function renderMarkdown(input: ReportInput): string {
     L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})${pr ? ` · draft PR ${pr.url}` : ""}`);
     L.push(`- **Why a person is needed:** ${item.finalReasons.join("; ")}`);
     for (const a of item.attempts) L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)} · ${evidenceLine(a)} · patch \`${a.evidenceDir}/repair.patch\``);
+    for (const a of item.attempts) if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team, attempt ${a.n}:** ${attemptTeamNotes(a).join(" ")}`);
     L.push("");
   }
   L.push("", "### Not reached", "");

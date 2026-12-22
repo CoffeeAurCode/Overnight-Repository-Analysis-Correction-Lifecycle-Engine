@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { finalVerdict, prepareRepair, reviewRepair, type RepairFinding, type ReviewInput, type TeamOptions } from "../src/agents/index.ts";
+import { finalVerdict, prepareRepair, reviewRepair, type RepairFinding, type ReviewInput, type TeamEvent, type TeamOptions } from "../src/agents/index.ts";
 import { extractJson } from "../src/agents/answers.ts";
 import { MAX_INPUT_CHARS, renderPrepareInput, renderReviewInput } from "../src/agents/prompts.ts";
 import type { Decision, Verdict } from "../src/pipeline/decide.ts";
@@ -487,4 +487,175 @@ test("finalVerdict does not change the policy object it was given", () => {
   const before = structuredClone(policy);
   finalVerdict(policy, reviews[1]!);
   assert.deepEqual(policy, before);
+});
+
+// ------------------------------------------------------------------------------- live events
+
+/** One short word per event, so a whole call reads as a line. */
+const label = (e: TeamEvent): string => {
+  switch (e.type) {
+    case "agent.started":
+      return `started ${e.agent} ${e.model}`;
+    case "agent.fallback":
+      return `fallback ${e.agent} ${e.model} -> ${e.next ?? "nothing"}`;
+    case "agent.turn":
+      return `turn ${e.turn.agent}`;
+    case "agent.handoff":
+      return `handoff ${e.from}>${e.to}`;
+    case "agent.answer":
+      return `answer ${e.agent} ${e.answer.kind}`;
+    case "agent.unavailable":
+      return "unavailable";
+  }
+};
+
+const M20 = "groq:openai/gpt-oss-20b";
+const M120 = "groq:openai/gpt-oss-120b";
+const QWEN = "groq:qwen/qwen3.8-27b";
+
+function watched(options: TeamOptions): { options: TeamOptions; events: TeamEvent[] } {
+  const events: TeamEvent[] = [];
+  return { options: { ...options, onEvent: (e) => void events.push(e) }, events };
+}
+
+test("the team reports each turn, handoff and the answer as it goes, in order, and the events are the trace", async () => {
+  const { options, events } = watched(scripted(forward).options);
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "work_order");
+  assert.deepEqual(events.map(label), [
+    `started scout ${M20}`, "turn scout", "handoff scout>planner",
+    `started planner ${M120}`, "turn planner", "handoff planner>engineer",
+    `started engineer ${M20}`, "turn engineer", "answer engineer work_order"
+  ]);
+  assert.deepEqual(events.flatMap((e) => (e.type === "agent.turn" ? [e.turn] : [])), result.trace.agents, "the turns are the trace's agents");
+  assert.deepEqual(events.flatMap((e) => (e.type === "agent.handoff" ? [{ from: e.from, to: e.to, reason: e.reason }] : [])), result.trace.handoffs);
+  assert.deepEqual(events.at(-1), { type: "agent.answer", agent: "engineer", answer: { kind: "work_order", approach: ORDER.approach } });
+});
+
+test("the answer says what the team concluded: needs a person, a verdict with its reasons, a new work order", async () => {
+  const person = watched(scripted(() => answer('{"decision":"needs_person","reason":"The fix needs a design decision."}')).options);
+  await prepareRepair(finding(), person.options);
+  assert.deepEqual(person.events.map(label), [`started scout ${M20}`, "turn scout", "answer scout needs_person"]);
+  assert.deepEqual(person.events.at(-1), { type: "agent.answer", agent: "scout", answer: { kind: "needs_person", reason: "The fix needs a design decision." } });
+
+  const doubt = watched(scripted(() => answer('{"verdict":"doubt","reasons":["the error text changed","no test covers it"]}')).options);
+  await reviewRepair(review(), doubt.options);
+  assert.deepEqual(doubt.events.at(-1), { type: "agent.answer", agent: "verifier", answer: { kind: "doubt", reasons: ["the error text changed", "no test covers it"] } });
+
+  const confirm = watched(scripted(() => answer('{"verdict":"confirm","reasons":[]}')).options);
+  await reviewRepair(review(), confirm.options);
+  assert.deepEqual(confirm.events.map(label), [`started verifier ${M120}`, "turn verifier", "answer verifier confirm"]);
+
+  // A new work order: only its approach, in one sentence.
+  const next = { ...ORDER, approach: "Use a module-level constant.   Then update the second call site as well." };
+  const rework = watched(scripted(({ agent }) => (agent === "verifier" ? handoff("planner", "failed") : agent === "planner" ? handoff("engineer", "plan") : answer(JSON.stringify(next)))).options);
+  await reviewRepair(review(), rework.options);
+  assert.deepEqual(rework.events.map(label), [
+    `started verifier ${M120}`, "turn verifier", "handoff verifier>planner",
+    `started planner ${M120}`, "turn planner", "handoff planner>engineer",
+    `started engineer ${M20}`, "turn engineer", "answer engineer rework"
+  ]);
+  assert.deepEqual(rework.events.at(-1), { type: "agent.answer", agent: "engineer", answer: { kind: "rework", approach: "Use a module-level constant." } });
+});
+
+test("a failed model is reported with the one asked next, and the turn is still reported once", async () => {
+  const { options, events } = watched(scripted((call) => (call.model === M20 ? Promise.reject(rateLimited()) : forward(call, 0))).options);
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "work_order");
+  assert.deepEqual(events.map(label), [
+    `started scout ${M20}`, `fallback scout ${M20} -> ${M120}`, "turn scout", "handoff scout>planner",
+    `started planner ${M120}`, "turn planner", "handoff planner>engineer",
+    // the 20b model is resting after its 429, so the engineer is not even asked on it
+    `started engineer ${M120}`, "turn engineer", "answer engineer work_order"
+  ]);
+  const fallback = events.find((e) => e.type === "agent.fallback");
+  assert.match(fallback?.type === "agent.fallback" ? fallback.reason : "", /429/);
+  assert.deepEqual(events.filter((e) => e.type === "agent.fallback").length, result.trace.agents.reduce((n, a) => n + a.fallbacks.length, 0), "one event for each failure in the trace");
+});
+
+test("a short 429 that is waited out names the same model as the one asked next", async () => {
+  let first = true;
+  const { options, events } = watched(scripted((call) => {
+    if (first && call.agent === "scout") {
+      first = false;
+      throw Object.assign(new Error("429 Rate limit reached. Please try again in 2s."), { status: 429 });
+    }
+    return forward(call, 0);
+  }).options);
+  await prepareRepair(finding(), { ...options, sleep: async () => undefined });
+  assert.deepEqual(events.slice(0, 3).map(label), [`started scout ${M20}`, `fallback scout ${M20} -> ${M20}`, "turn scout"]);
+});
+
+test("when every model fails the turn ends, the last failure has no next model, and unavailable comes last and once", async () => {
+  const { options, events } = watched(scripted(() => Promise.reject(rateLimited())).options);
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "unavailable");
+  assert.deepEqual(events.map(label), [
+    `started scout ${M20}`, `fallback scout ${M20} -> ${M120}`, `fallback scout ${M120} -> ${QWEN}`, `fallback scout ${QWEN} -> nothing`, "turn scout", "unavailable"
+  ]);
+  const last = events.at(-1);
+  assert.equal(last?.type === "agent.unavailable" ? last.reason : "", result.kind === "unavailable" ? result.reason : "?");
+  const turn = events.find((e) => e.type === "agent.turn");
+  assert.equal(turn?.type === "agent.turn" ? turn.turn.failedRequests : -1, 3);
+});
+
+test("a model that never answers: the time limit ends the turn and gives unavailable", async () => {
+  const { options, events } = watched(scripted(() => new Promise<ModelResponse>(() => undefined)).options);
+  const result = await prepareRepair(finding(), { ...options, timeoutMs: 150 });
+  assert.equal(result.kind, "unavailable");
+  assert.deepEqual(events.map(label), [`started scout ${M20}`, `fallback scout ${M20} -> nothing`, "turn scout", "unavailable"]);
+});
+
+test("a team with every model resting asks nobody: no agent starts, and only unavailable is reported", async () => {
+  const cooldowns = new Map([[M20, Date.now() + 60_000], [M120, Date.now() + 60_000], [QWEN, Date.now() + 60_000]]);
+  const { options, events } = watched({ ...scripted(forward).options, cooldowns });
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "unavailable");
+  assert.deepEqual(events.map(label), ["unavailable"]);
+});
+
+test("a handoff that a model asked for and Omega refused is not reported", async () => {
+  const { options, events } = watched(scripted(({ agent }) => (agent === "scout" ? handoff("verifier", "wrong target") : answer("{}"))).options);
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "unavailable");
+  assert.deepEqual(result.trace.handoffs, []);
+  assert.deepEqual(events.map(label), [`started scout ${M20}`, "turn scout", "unavailable"]);
+});
+
+test("a repair try is the same turn: one start and one end for the agent, whatever it took", async () => {
+  let engineerCalls = 0;
+  const { options, events } = watched(scripted(({ agent }) => {
+    if (agent === "scout") return handoff("planner", "ok");
+    if (agent === "planner") return handoff("engineer", "plan");
+    engineerCalls += 1;
+    return engineerCalls === 1 ? answer("I think you should fix the literal.") : answer(JSON.stringify(ORDER));
+  }).options);
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "work_order");
+  assert.deepEqual(events.map(label).filter((l) => l.includes("engineer") && !l.startsWith("handoff")), [`started engineer ${M20}`, "turn engineer", "answer engineer work_order"]);
+  const turn = events.find((e) => e.type === "agent.turn" && e.turn.agent === "engineer");
+  assert.equal(turn?.type === "agent.turn" ? turn.turn.requests : 0, 2);
+});
+
+test("a callback that throws, or whose promise fails, changes nothing about the call", async () => {
+  const quiet = await prepareRepair(finding(), scripted(forward).options);
+  const seen: string[] = [];
+  const throwing = await prepareRepair(finding(), {
+    ...scripted(forward).options,
+    onEvent: (e) => {
+      seen.push(e.type);
+      throw new Error("the dashboard broke");
+    }
+  });
+  const rejecting = await prepareRepair(finding(), { ...scripted(forward).options, onEvent: () => Promise.reject(new Error("and so did this")) });
+  for (const result of [throwing, rejecting]) {
+    assert.equal(result.kind, quiet.kind);
+    assert.deepEqual(result.kind === "work_order" ? result.order : undefined, ORDER);
+    assert.deepEqual(result.trace.agents.map((a) => [a.agent, a.model, a.requests]), quiet.trace.agents.map((a) => [a.agent, a.model, a.requests]));
+    assert.deepEqual(result.trace.handoffs, quiet.trace.handoffs);
+  }
+  assert.equal(seen.length, 9, "every event still reached the callback, throwing or not");
+  // And on the failing path, too.
+  const down = await prepareRepair(finding(), { ...scripted(() => Promise.reject(rateLimited())).options, onEvent: () => { throw new Error("nope"); } });
+  assert.equal(down.kind, "unavailable");
 });

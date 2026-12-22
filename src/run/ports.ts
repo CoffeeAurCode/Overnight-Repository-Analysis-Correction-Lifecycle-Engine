@@ -2,7 +2,7 @@
 // call git, the SonarQube scanner and Web API, Tirion, the target's tests and GitHub; tests swap in
 // stand-ins so a whole run (including a crash and resume) can be checked without network or quota.
 
-import { prepareRepair, reviewRepair, teamUnavailable, vendorOf, type AgentRole, type Cooldowns, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamOptions } from "../agents/index.ts";
+import { prepareRepair, reviewRepair, teamUnavailable, vendorOf, type AgentRole, type Cooldowns, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamEventSink, type TeamOptions } from "../agents/index.ts";
 import type { OracleConfig } from "../config.ts";
 import * as git from "../git.ts";
 import * as github from "../github.ts";
@@ -40,11 +40,13 @@ export interface Ports {
   tirion(request: TirionRunRequest): Promise<TirionRunSummary>;
   /**
    * The Omega agent team. Neither call throws: when the team cannot be asked (switched off, no key, a
-   * free tier that is down) it answers `unavailable` and the run goes on without it.
+   * free tier that is down) it answers `unavailable` and the run goes on without it. `onEvent` hears of each
+   * agent's turn, model failure, handoff and answer while the call is going on; a call that never reports
+   * (a stand-in, a team that cannot be asked) leaves it silent, and the caller then has only the result.
    */
   team: {
-    prepare(finding: RepairFinding): Promise<PrepareResult>;
-    review(input: ReviewInput): Promise<ReviewResult>;
+    prepare(finding: RepairFinding, onEvent?: TeamEventSink): Promise<PrepareResult>;
+    review(input: ReviewInput, onEvent?: TeamEventSink): Promise<ReviewResult>;
   };
   github: {
     /** The open pull requests of the PR repo. Throws when GitHub cannot be asked; the run then goes on without the answer. */
@@ -83,7 +85,7 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
   const cooldowns: Cooldowns = new Map();
   const setup = () => teamSetup(config, env, cooldowns, teamOverrides);
   const noKey = (...roles: AgentRole[]) => (roles.every(setup().answers) ? undefined : "GROQ_API_KEY is not set, so the agent team is not asked");
-  const teamOptions = (): TeamOptions => setup().options;
+  const teamOptions = (onEvent?: TeamEventSink): TeamOptions => ({ ...setup().options, ...(onEvent ? { onEvent } : {}) });
   return {
     now: () => new Date(),
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -133,13 +135,13 @@ export function realPorts(config: OracleConfig, client: SonarClient, token: stri
     tests: runTests,
     tirion: (request) => runTirion(request, config.tirion),
     team: {
-      prepare: async (finding) => {
+      prepare: async (finding, onEvent) => {
         const missing = noKey("scout", "planner", "engineer");
-        return missing ? teamUnavailable(missing) : prepareRepair(finding, teamOptions());
+        return missing ? teamUnavailable(missing) : prepareRepair(finding, teamOptions(onEvent));
       },
-      review: async (input) => {
+      review: async (input, onEvent) => {
         const missing = noKey("verifier");
-        return missing ? teamUnavailable(missing) : reviewRepair(input, teamOptions());
+        return missing ? teamUnavailable(missing) : reviewRepair(input, teamOptions(onEvent));
       }
     },
     github: {

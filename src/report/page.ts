@@ -9,6 +9,7 @@ import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { IssueRecord } from "../run/state.ts";
 import { attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, tierUsage, type ReportInput } from "./morning.ts";
 import { kindOf, laterReason } from "./plain.ts";
+import { attemptTeamNotes } from "./team.ts";
 
 const esc = (text: unknown) => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 /** Links only ever point at web pages, whatever a tool put in the data. */
@@ -86,7 +87,8 @@ export function renderHtml(input: ReportInput): string {
       ({ kind, items }) => `<section class="g"><div class="gh"><h3>${esc(kind.title)}</h3><b>${count(items.length, "fix", "fixes")}</b><p>${esc(kind.about)}</p>${kind.careful ? `<p class="slow">${esc(kind.careful)}</p>` : ""}</div><ul>${items
         .map((i) => {
           const pr = openPr(i);
-          return `<li>${pr ? link(pr.url, `#${pr.number}`, ' class="pr"') : '<span class="pr">?</span>'}<div><p class="m">${esc(i.message)}</p><code>${place(i)}</code><p class="proof">${proof(i)} ${link(i.issueUrl, "See the problem")}</p></div></li>`;
+          const team = lastAttempt(i) ? attemptTeamNotes(lastAttempt(i)!) : [];
+          return `<li>${pr ? link(pr.url, `#${pr.number}`, ' class="pr"') : '<span class="pr">?</span>'}<div><p class="m">${esc(i.message)}</p><code>${place(i)}</code><p class="proof">${proof(i)} ${link(i.issueUrl, "See the problem")}</p>${team.length ? `<p class="proof">${plainText(team.join(" "))}</p>` : ""}</div></li>`;
         })
         .join("")}</ul></section>`
     )
@@ -94,7 +96,7 @@ export function renderHtml(input: ReportInput): string {
 
   const story = (item: IssueRecord) => {
     const pr = openPr(item);
-    return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code>${item.finalReasons.length ? `<p class="proof">${plainText(item.finalReasons.join("; "))}</p>` : ""}<details class="tries"><summary>What I tried (${item.attempts.length})</summary><ol>${item.attempts.map((a) => `<li>${a.counted ? "" : "(not counted) "}${plainText(attemptLine(a))}. ${plainText(evidenceLine(a))}</li>`).join("")}</ol></details><p class="proof">${link(item.issueUrl, "See the problem")}${pr ? `, ${link(pr.url, `draft pull request #${pr.number}`)}` : ""}</p></li>`;
+    return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code>${item.finalReasons.length ? `<p class="proof">${plainText(item.finalReasons.join("; "))}</p>` : ""}<details class="tries"><summary>What I tried (${item.attempts.length})</summary><ol>${item.attempts.map((a) => `<li>${a.counted ? "" : "(not counted) "}${plainText(attemptLine(a))}. ${plainText(evidenceLine(a))}${attemptTeamNotes(a).length ? `<br>${plainText(attemptTeamNotes(a).join(" "))}` : ""}</li>`).join("")}</ol></details><p class="proof">${link(item.issueUrl, "See the problem")}${pr ? `, ${link(pr.url, `draft pull request #${pr.number}`)}` : ""}</p></li>`;
   };
   const stories = (items: IssueRecord[]) => `<ul class="stories">${items.map(story).join("")}</ul>`;
 

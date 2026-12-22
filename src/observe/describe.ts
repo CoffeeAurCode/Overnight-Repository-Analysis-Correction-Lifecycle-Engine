@@ -1,6 +1,7 @@
 // One readable line per evidence-log event, for the console, `oracle watch` and the live page.
 // Returns undefined for events that are not worth a line of their own.
 
+import { agentName } from "../agents/names.ts";
 import type { LedgerEntry } from "../evidence/ledger.ts";
 import { duringText, type During } from "../run/progress.ts";
 
@@ -52,6 +53,37 @@ export function describeEvent(entry: Pick<LedgerEntry, "type" | "data">, options
       return `▶ ${s(d.issue)} attempt ${s(d.attempt)} on ${s(d.tier)} (${s(d.model)}): ${s(d.rule)} in ${s(d.file)}`;
     case "tirion.started":
       return `  Tirion repairing with ${s(d.provider)}/${s(d.model)}`;
+    // The agent team, one line per thing that happened. Old logs have only turns and handoffs, or none.
+    case "agent.started":
+      return `  ${agentName(s(d.agent))} starts on ${s(d.model)}`;
+    case "agent.fallback":
+      return `  ⚠ ${agentName(s(d.agent))}: ${s(d.model)} failed (${s(d.reason)}); ${d.next ? `asking ${s(d.next)}` : "no other model to ask"}`;
+    case "agent.turn": {
+      const failed = Number(d.failedRequests) || 0;
+      const answered = failed < (Number(d.requests) || 0);
+      return `  ${agentName(s(d.agent))} ${answered ? "answered" : "got no answer"} on ${s(d.model)} (${s(d.requests)} request${Number(d.requests) === 1 ? "" : "s"}${failed ? `, ${failed} failed` : ""}, ${s(d.totalTokens)} tokens, ${ms(d.durationMs)})`;
+    }
+    case "agent.handoff":
+      return `  ${agentName(s(d.from))} hands over to ${agentName(s(d.to))}${d.reason ? `: ${s(d.reason)}` : ""}`;
+    case "agent.answer": {
+      const reasons = Array.isArray(d.reasons) ? d.reasons.map(String).filter(Boolean).join("; ") : "";
+      switch (d.kind) {
+        case "work_order":
+          return `  Work order: ${s(d.approach)}`;
+        case "rework":
+          return `  The Verifier asks for a new work order: ${s(d.approach)}`;
+        case "needs_person":
+          return `  The ${agentName(s(d.agent))} says a person should look at this: ${s(d.reason)}`;
+        case "confirm":
+          return `  The Verifier has nothing to object to${reasons ? `: ${reasons}` : ""}`;
+        case "doubt":
+          return `  The Verifier doubts the fix${reasons ? `: ${reasons}` : ""}`;
+        default:
+          return undefined;
+      }
+    }
+    case "agent.unavailable":
+      return `  ⚠ The agent team could not answer: ${s(d.reason)}`;
     case "attempt.finished":
       return `■ ${s(d.issue)} attempt ${s(d.attempt)}: ${s(d.verdict).toUpperCase()}${Array.isArray(d.reasons) && d.reasons.length ? `: ${d.reasons.join("; ")}` : ""}`;
     case "attempt.error":

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifyLedger } from "../src/evidence/ledger.ts";
+import { NightFeed } from "../src/observe/feed.ts";
 import { startRun } from "../src/run/driver.ts";
 import type { RunState } from "../src/run/state.ts";
 import { isLiveRun, orphansOf } from "../src/util/orphans.ts";
@@ -90,6 +91,19 @@ test("killed after the planning team answered, the resumed run replays the work 
   assert.equal(log.filter((e) => e.type === "step.finished" && e.data.step === "triage" && e.data.issue === "ISSUE-A").length, 1);
   assert.equal(log.filter((e) => e.type === "agent.turn" && e.data.issue === "ISSUE-A" && e.data.step === "triage").length, 3, "the three turns the child's team took are logged once; the resumed run replayed instead of asking");
   assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+});
+
+test("killed in the middle of a team call, the step is asked again after the resume, and the dashboard shows the agent as cut off", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-team-"));
+  const runDir = await crashAt(dir, "team", '"type":"agent.started"');
+  const { world, log } = await resume(dir, runDir);
+  assert.equal(world.calls.team.prepare.filter((key) => key === "ISSUE-A").length, 1, "the interrupted triage is asked again, like any step that did not finish");
+  const triage = log.filter((e) => e.type.startsWith("agent.") && e.data.issue === "ISSUE-A" && e.data.step === "triage").map((e) => e.type);
+  assert.deepEqual(triage, ["agent.started", "agent.unavailable"], "the child's start stays in the log as it happened; the resumed call is a call of its own");
+  const feed = new NightFeed({ runDir, now: () => Date.parse(log.at(-1)!.at) });
+  for (const e of log) feed.apply({ type: e.type, at: e.at, data: e.data as never });
+  const lines = feed.items.flatMap((item) => item.lines).filter((line) => line.step?.startsWith("agent:"));
+  assert.deepEqual(lines.map((l) => [l.tone, l.text]), [["warn", "Cut off here: Scout is working"]], "the agent that never finished its turn is cut off, not left spinning");
 });
 
 test("a crash between pinning a baseline and building its queue loses no work", { timeout: 180_000 }, async () => {

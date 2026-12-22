@@ -12,9 +12,17 @@ import type { ProviderState } from "../repair/providers.ts";
 
 export type IssueStatus = "queued" | "in_progress" | "verified" | "rejected" | "escalated" | "not_reached";
 
-/** What the planning team (Scout, Planner, Engineer) said before the repair. The trace stays in the journal and the evidence log. */
+/** Which model answered for which agent, as the team's trace says (kept so the report can name them). */
+export interface TeamModel {
+  agent: string;
+  model: string;
+}
+
+/** What the planning team (Scout, Planner, Engineer) said before the repair. The rest of the trace stays in the journal and the evidence log. */
 export interface TeamTriage {
   kind: "work_order" | "needs_person" | "unavailable";
+  /** The agents that took part and their models. Absent when no model was asked (a rework order) and in older runs. */
+  agents?: TeamModel[];
   /** `rework`: the order came from the verifier of an earlier attempt, so no model was asked for it. */
   source?: "team" | "rework";
   order?: WorkOrder;
@@ -24,6 +32,8 @@ export interface TeamTriage {
 /** What the verifier said after the repair; a `rework` carries the work order for the next attempt. */
 export interface TeamReview {
   kind: "confirm" | "doubt" | "rework" | "unavailable";
+  /** The agents that took part and their models (absent in older runs). */
+  agents?: TeamModel[];
   reasons?: string[];
   reason?: string;
   order?: WorkOrder;

@@ -8,6 +8,7 @@
 
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { agentName } from "../agents/names.ts";
 import type { LedgerEntry } from "../evidence/ledger.ts";
 import { duringText, type AgentProgress, type During } from "../run/progress.ts";
 
@@ -105,7 +106,8 @@ const CHECK_LABEL: Record<string, string> = {
   "SonarQube project": "SonarQube project",
   "verification project": "Second project for checking fixes",
   "SonarQube reachable": "SonarQube reachable",
-  "tests configured": "Your tests"
+  "tests configured": "Your tests",
+  "agent team": "The agent team (Scout, Planner, Engineer, Verifier)"
 };
 
 /** step -> [while running, when finished]. Steps not listed only show up in details, or if they fail. */
@@ -130,6 +132,8 @@ const QUIET_STEP: Record<string, string> = {
   plan: "Wrote the plan: which files, how big, what counts as fixed",
   diff: "Read what changed",
   scope: "Checked the change stays inside the plan",
+  triage: "Asked the agent team for a work order",
+  review: "Asked the agent team for a second opinion on the fix",
   decision: "Decided from the evidence",
   commit: "Committed the fix",
   push: "Pushed the branch"
@@ -159,6 +163,8 @@ export class NightFeed {
   private attempt: { key: string; n: number; file: string } | undefined;
   private waiting: { until: string; reason: string } | undefined;
   private flash: { mood: Mood; head: string; say: string; until: number } | undefined;
+  /** The agent of the team that has begun its turn and not ended it, as the log says. Nothing else is ever shown as working. */
+  private teamNow: { agent: string; since: string } | undefined;
   private baselineRuns = 1;
   private repo = "your repo";
   private checking = false;
@@ -192,6 +198,7 @@ export class NightFeed {
 
   /** Marks what was running when the run died, so an old line does not keep spinning. */
   private cutOff(paused = false): void {
+    this.teamNow = undefined;
     for (const item of this.items) {
       if (item.state === "run") item.state = "warn";
       for (const line of item.lines) {
@@ -344,6 +351,14 @@ export class NightFeed {
         this.current = item;
         break;
       }
+      case "agent.started":
+      case "agent.fallback":
+      case "agent.turn":
+      case "agent.handoff":
+      case "agent.answer":
+      case "agent.unavailable":
+        this.teamEvent(entry.type, d, at);
+        break;
       case "attempt.finished":
         this.attemptFinished(d);
         break;
@@ -353,7 +368,7 @@ export class NightFeed {
           this.current.state = "bad";
           this.current.lines.push({ tone: "bad", text: entry.type === "attempt.error" ? "Something broke on my side, this try doesn’t count" : "This try was cut off, so I’ll start a new one", note: clean(str(d.reason)) });
         }
-        this.active = this.attempt = undefined;
+        this.active = this.attempt = this.teamNow = undefined;
         break;
       case "provider.status":
         this.open(`provider-${at}`, at, "Switching models", "warn").lines.push({ tone: "warn", text: clean(str(d.note)) });
@@ -403,12 +418,78 @@ export class NightFeed {
     this.active = { step, since: at, ...this.tailFor(step, d) };
   }
 
+  /**
+   * One event of the agent team. A line spins from the moment an agent's turn starts until its turn
+   * ends; nothing is shown for an agent the log has not said is at work.
+   */
+  private teamEvent(type: string, d: Data, at: string): void {
+    const item = this.current;
+    const agent = str(d.agent);
+    const name = agentName(agent);
+    const running = (who: string) => {
+      for (let i = (item?.lines.length ?? 0) - 1; i >= 0; i -= 1) {
+        const line = item!.lines[i]!;
+        if (line.tone === "run" && line.step === `agent:${who}`) return line;
+      }
+      return undefined;
+    };
+    switch (type) {
+      case "agent.started":
+        this.teamNow = { agent, since: at };
+        item?.lines.push({ tone: "run", text: `${name} is working`, note: clean(str(d.model)), step: `agent:${agent}` });
+        break;
+      case "agent.fallback": {
+        const line = running(agent);
+        if (line && d.next) line.note = clean(str(d.next));
+        item?.lines.push({ tone: "warn", text: `${name}: ${clean(str(d.model))} didn’t answer, ${d.next ? `trying ${clean(str(d.next))}` : "no other model left"}`, note: clean(str(d.reason)).slice(0, 120) });
+        break;
+      }
+      case "agent.turn": {
+        if (this.teamNow?.agent === agent) this.teamNow = undefined;
+        const answered = num(d.failedRequests) < num(d.requests);
+        const done: FeedLine = { tone: answered ? "dim" : "warn", text: `${name} ${answered ? "answered" : "got no answer"}`, note: `${clean(str(d.model))}, ${took(num(d.durationMs))}`, detail: true, step: `agent:${agent}` };
+        const line = running(agent);
+        if (line) Object.assign(line, done);
+        else item?.lines.push(done);
+        break;
+      }
+      case "agent.handoff":
+        item?.lines.push({ tone: "text", text: `${agentName(str(d.from))} handed over to ${agentName(str(d.to))}`, note: clean(str(d.reason)).slice(0, 160) });
+        break;
+      case "agent.answer": {
+        this.teamNow = undefined;
+        const reasons = clean(Array.isArray(d.reasons) ? d.reasons.map(String).filter(Boolean).join("; ") : "");
+        if (d.kind === "work_order") item?.lines.push({ tone: "ok", text: `Work order: ${clean(str(d.approach))}` });
+        else if (d.kind === "rework") item?.lines.push({ tone: "warn", text: `The Verifier asked for a new work order: ${clean(str(d.approach))}` });
+        else if (d.kind === "needs_person") item?.lines.push({ tone: "warn", text: `The ${name} says a person should look at this`, note: clean(str(d.reason)) });
+        else if (d.kind === "confirm") item?.lines.push({ tone: "text", text: "The Verifier has nothing to object to", ...(reasons ? { note: reasons } : {}) });
+        else if (d.kind === "doubt") item?.lines.push({ tone: "warn", text: "The Verifier doubts the fix", ...(reasons ? { note: reasons } : {}) });
+        break;
+      }
+      case "agent.unavailable":
+        this.teamNow = undefined;
+        item?.lines.push({ tone: "warn", text: "The agent team couldn’t help this time", note: clean(str(d.reason)).slice(0, 160) });
+        break;
+    }
+  }
+
+  /** A team step is over: an agent line that never got its end must not keep spinning. */
+  private settleTeam(item: FeedItem): void {
+    this.teamNow = undefined;
+    for (const line of item.lines) {
+      if (line.tone !== "run" || !line.step?.startsWith("agent:")) continue;
+      Object.assign(line, { tone: "warn", text: `${agentName(line.step.slice(6))} didn’t report back`, note: "" });
+      delete line.step;
+    }
+  }
+
   private stepFinished(d: Data): void {
     const step = str(d.step);
     this.poll();
     if (this.active?.step === step) this.active = undefined;
     const item = this.current;
     if (!item) return;
+    if (step === "triage" || step === "review") this.settleTeam(item);
     const line = TAGGED(item, step);
     const time = took(num(d.durationMs));
     if (d.skipped) {
@@ -503,9 +584,11 @@ export class NightFeed {
       const file = base(this.attempt.file);
       const again = this.current?.title.includes(", continued") ?? false;
       const message = clean(this.issue(this.attempt.key)?.message ?? "One small, bounded change.");
-      if (["worktree", "plan"].includes(step)) return { stage: 2, mood: "think", head: `Planning a fix for ${file}`, say: "Which files, how big, and what counts as fixed. Decided before any code changes.", ...busy("Planning") };
-      if (["diff", "scope", "tests", "verify"].includes(step)) return { stage: 4, mood: "test", head: `Checking the fix in ${file}`, say: "Your tests, then a fresh SonarQube scan. The agent doesn’t get to grade its own work.", ...busy(step === "verify" ? "Waiting for SonarQube" : step === "tests" ? "Running your tests" : "Reading the change") };
-      if (["decision", "commit", "push", "pr"].includes(step)) return { stage: 5, mood: "test", head: `Deciding on ${file}`, say: "Fixed rules look at the evidence. No AI has a vote here.", ...busy(step === "pr" ? "Opening the pull request" : "Deciding") };
+      // While the team is asked, the spinner names the agent the log says is at work, and only that one.
+      const team = (fallback: string) => (this.active ? { busy: { text: this.teamNow ? `${agentName(this.teamNow.agent)} is working` : fallback, since: this.teamNow?.since ?? this.active.since } } : {});
+      if (["worktree", "plan", "triage"].includes(step)) return { stage: 2, mood: "think", head: `Planning a fix for ${file}`, say: "Which files, how big, and what counts as fixed. Decided before any code changes.", ...(step === "triage" ? team("Asking the agent team") : busy("Planning")) };
+      if (["diff", "scope", "tests", "verify", "review"].includes(step)) return { stage: 4, mood: "test", head: `Checking the fix in ${file}`, say: "Your tests, then a fresh SonarQube scan. The agent doesn’t get to grade its own work.", ...(step === "review" ? team("Asking the agent team") : busy(step === "verify" ? "Waiting for SonarQube" : step === "tests" ? "Running your tests" : "Reading the change")) };
+      if (["decision", "commit", "push", "pr"].includes(step)) return { stage: 5, mood: "test", head: `Deciding on ${file}`, say: "Fixed rules look at the evidence. The Verifier can only make the verdict stricter, never approve.", ...busy(step === "pr" ? "Opening the pull request" : "Deciding") };
       return { stage: 3, mood: "code", head: `${again ? "Back to fixing" : "Fixing"} ${file}`, say: message, ...busy("Tirion is writing the fix") };
     }
     if (step === "prioritise") return { stage: 1, mood: "think", head: "Picking what to fix first", say: "Small, safe and testable goes first. Risky stuff waits for you.", ...busy("Ranking the problems") };
@@ -592,6 +675,12 @@ export class NightFeed {
         for (const x of diff.slice(0, 8)) push(x);
         if (diff.length > 8) push({ tone: "dim", text: `and ${diff.length - 8} more lines` });
       }
+    } else if (name === "write_file" && typeof a.path === "string") {
+      // A whole file written: its lines are all new as far as the log can tell.
+      const written = changedLines("", str(a.content));
+      push({ tone: "text", text: `Write ${clean(base(a.path))}`, note: `+${written.length}` });
+      for (const x of written.slice(0, 8)) push(x);
+      if (written.length > 8) push({ tone: "dim", text: `and ${written.length - 8} more lines` });
     } else push({ tone: "text", text: clean(name.replaceAll("_", " ")) });
   }
 }

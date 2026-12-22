@@ -7,7 +7,8 @@ import type { Decision, RepairEvidence } from "../pipeline/decide.ts";
 import type { RepairTask } from "../pipeline/plan.ts";
 import type { TirionRunSummary } from "../repair/tirion.ts";
 import type { Baseline } from "../run/night.ts";
-import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
+import type { AttemptRecord, IssueRecord, RunState, TeamReview, TeamTriage } from "../run/state.ts";
+import { teamNotes } from "./team.ts";
 
 export function renderPrBody(input: {
   run: RunState;
@@ -19,6 +20,8 @@ export function renderPrBody(input: {
   tirion: TirionRunSummary;
   evidence: RepairEvidence;
   decision: Decision;
+  /** What the agent team did for this attempt, when it was asked. */
+  team?: { triage?: TeamTriage; review?: TeamReview };
   verifyProjectKey: string;
   sonarHost: string;
 }): string {
@@ -50,6 +53,12 @@ export function renderPrBody(input: {
   if (tirion.claim?.summary) {
     lines.push("Tirion's own account (recorded, **not** used to decide):", "");
     lines.push(...tirion.claim.summary.split(/\r?\n/).map((l) => `> ${l}`), "");
+  }
+  const team = input.team ? teamNotes(input.team) : [];
+  if (team.length > 0) {
+    lines.push("## The agent team", "");
+    for (const note of team) lines.push(`- ${note}`);
+    lines.push("", "The team prepares the work order and gives a second opinion. It can only make the verdict stricter; the checks below decide.", "");
   }
   lines.push("## Evidence", "");
   lines.push("| Check | Result |", "|---|---|");

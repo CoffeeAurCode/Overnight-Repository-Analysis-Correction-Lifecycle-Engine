@@ -32,7 +32,7 @@ import {
   type OmegaDurableTaskStepHandlerContext
 } from "@future-agi/omega-core";
 import type { WorkOrder } from "../agents/answers.ts";
-import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamTrace } from "../agents/team.ts";
+import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamEvent, type TeamEventSink, type TeamTrace } from "../agents/team.ts";
 import { CLAUDE_VENDOR } from "../agents/claude-code.ts";
 import { scrub, vendorOf } from "../agents/models.ts";
 import { readCodeAfter } from "../agents/wide.ts";
@@ -55,7 +55,7 @@ import { compareIssueSets } from "../verify/sonar-diff.ts";
 import { newlyFailing, type TestRun } from "../verify/tests.ts";
 import { renderPrBody } from "../report/pr.ts";
 import type { Ports } from "./ports.ts";
-import { saveState, type AttemptRecord, type BaselineRecord, type IssueRecord, type RecordedDecision, type RunState, type TeamReview, type TeamTriage } from "./state.ts";
+import { saveState, type AttemptRecord, type BaselineRecord, type IssueRecord, type RecordedDecision, type RunState, type TeamModel, type TeamReview, type TeamTriage } from "./state.ts";
 
 const CLAIM_LEASE_MS = 4 * 60 * 60 * 1000;
 const MAX_UNCOUNTED_ATTEMPTS = 8;
@@ -629,25 +629,69 @@ type TriageResult =
 /** The journaled result of `review`: the verifier's answer, or why nobody was asked. */
 type ReviewStepResult = ReviewResult | { skipped: true; reason: string };
 
-/** What the evidence log shows of one call of the team; it is written when the step runs, never on a replay. */
-function logTeam(run: RunContext, step: "triage" | "review", a: AttemptContext, result: PrepareResult | ReviewResult): void {
+/**
+ * What the evidence log shows of one call of the team. The team reports as it goes (`sink`): an agent's
+ * turn begins, a model fails, a turn ends, a handoff is carried out, the team answers. Each of those is
+ * written the moment it is heard, and only then; `rest` writes what the call did not report (a team that
+ * cannot be asked, a stand-in, an error on the way) from the result's trace, so every event is in the log
+ * exactly once. Both run when the step runs, never on a replay.
+ */
+function teamLog(run: RunContext, step: "triage" | "review", a: AttemptContext): { sink: TeamEventSink; rest: (result: PrepareResult | ReviewResult) => void } {
   const labels = { step, issue: a.item.issueKey, attempt: a.attempt.n };
-  for (const turn of result.trace.agents) {
-    run.ledger.append("agent.turn", {
-      ...labels,
-      agent: turn.agent,
-      model: turn.model,
-      requests: turn.requests,
-      failedRequests: turn.failedRequests,
-      inputTokens: turn.inputTokens,
-      outputTokens: turn.outputTokens,
-      totalTokens: turn.totalTokens,
-      durationMs: turn.durationMs,
-      ...(turn.fallbacks.length > 0 ? { fallbacks: toJson(turn.fallbacks) } : {})
-    });
-  }
-  for (const handoff of result.trace.handoffs) run.ledger.append("agent.handoff", { ...labels, from: handoff.from, to: handoff.to, reason: handoff.reason });
-  if (result.kind === "unavailable") run.ledger.append("agent.unavailable", { ...labels, reason: result.reason });
+  const reported = { turns: 0, handoffs: 0, unavailable: 0 };
+  const turn = (t: TeamTrace["agents"][number]) => ({
+    ...labels,
+    agent: t.agent,
+    model: t.model,
+    requests: t.requests,
+    failedRequests: t.failedRequests,
+    inputTokens: t.inputTokens,
+    outputTokens: t.outputTokens,
+    totalTokens: t.totalTokens,
+    durationMs: t.durationMs,
+    ...(t.fallbacks.length > 0 ? { fallbacks: toJson(t.fallbacks) } : {})
+  });
+  const handoff = (h: TeamTrace["handoffs"][number]) => ({ ...labels, from: h.from, to: h.to, reason: h.reason });
+  const sink = (event: TeamEvent): void => {
+    switch (event.type) {
+      case "agent.started":
+        run.ledger.append("agent.started", { ...labels, agent: event.agent, model: event.model });
+        break;
+      case "agent.fallback":
+        run.ledger.append("agent.fallback", { ...labels, agent: event.agent, model: event.model, ...(event.next ? { next: event.next } : {}), reason: event.reason });
+        break;
+      case "agent.turn":
+        run.ledger.append("agent.turn", turn(event.turn));
+        reported.turns += 1;
+        break;
+      case "agent.handoff":
+        run.ledger.append("agent.handoff", handoff(event));
+        reported.handoffs += 1;
+        break;
+      case "agent.answer":
+        run.ledger.append("agent.answer", { ...labels, agent: event.agent, ...toJson(event.answer) as Record<string, JsonValue> });
+        break;
+      case "agent.unavailable":
+        run.ledger.append("agent.unavailable", { ...labels, reason: scrub(event.reason) });
+        reported.unavailable += 1;
+        break;
+    }
+  };
+  const rest = (result: PrepareResult | ReviewResult): void => {
+    for (const t of result.trace.agents.slice(reported.turns)) run.ledger.append("agent.turn", turn(t));
+    for (const h of result.trace.handoffs.slice(reported.handoffs)) run.ledger.append("agent.handoff", handoff(h));
+    if (result.kind === "unavailable" && reported.unavailable === 0) run.ledger.append("agent.unavailable", { ...labels, reason: result.reason });
+  };
+  return { sink, rest };
+}
+
+const modelsOf = (trace: TeamTrace | undefined): TeamModel[] | undefined => (trace && trace.agents.length > 0 ? trace.agents.map((t) => ({ agent: t.agent, model: t.model })) : undefined);
+
+/** What the run state keeps of a triage: its answer and who gave it, not the whole trace. */
+function recordTriage(triage: TriageResult): TeamTriage {
+  const { trace, ...kept } = triage;
+  const agents = modelsOf(trace);
+  return { ...kept, ...(agents ? { agents } : {}) } as TeamTriage;
 }
 
 /** Asks the team; whatever goes wrong comes back as `unavailable`, because the run must go on without it. */
@@ -756,8 +800,9 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
         if (!config.agents.enabled) return ok({ kind: "unavailable", reason: "the agent team is switched off (agents.enabled is false)" } satisfies TriageResult);
         if (a.inherited) return ok({ kind: "work_order", order: a.inherited, source: "rework" } satisfies TriageResult);
         const code = readCode(worktree, a.task.file, a.task.startLine - TEAM_CONTEXT, a.task.endLine + TEAM_CONTEXT);
-        const result = await askTeam(() => ports.team.prepare(finding(code)));
-        logTeam(run, "triage", a, result);
+        const log = teamLog(run, "triage", a);
+        const result = await askTeam(() => ports.team.prepare(finding(code), log.sink));
+        log.rest(result);
         return ok(result.kind === "work_order" ? { ...result, source: "team" } : result);
       }
     },
@@ -887,7 +932,7 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
           diff = readFileSync(join(dir, "repair.patch"), "utf8");
         } catch (error) {
           const result = teamUnavailable(`the diff could not be read: ${(error as Error).message.slice(0, 200)}`);
-          logTeam(run, "review", a, result);
+          teamLog(run, "review", a).rest(result);
           return ok(result);
         }
         const triage = prior<TriageResult>(ctx, "triage");
@@ -905,8 +950,9 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
           attemptsUsed: countedSoFar + 1,
           maxAttempts: a.task.maxAttempts
         };
-        const result = await askTeam(() => ports.team.review(input));
-        logTeam(run, "review", a, result);
+        const log = teamLog(run, "review", a);
+        const result = await askTeam(() => ports.team.review(input, log.sink));
+        log.rest(result);
         return ok(result);
       }
     },
@@ -925,7 +971,9 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
         const review = prior<ReviewStepResult & { skipped?: boolean }>(ctx, "review");
         if (!review || review.skipped === true) return ok({ ...policy, policy } satisfies RecordedDecision);
         const asked = review as ReviewResult;
-        const said: TeamReview = asked.kind === "rework" ? { kind: "rework", order: asked.order } : asked.kind === "unavailable" ? { kind: "unavailable", reason: asked.reason } : { kind: asked.kind, reasons: asked.reasons };
+        const agents = modelsOf(asked.trace);
+        const who = agents ? { agents } : {};
+        const said: TeamReview = asked.kind === "rework" ? { kind: "rework", ...who, order: asked.order } : asked.kind === "unavailable" ? { kind: "unavailable", ...who, reason: asked.reason } : { kind: asked.kind, ...who, reasons: asked.reasons };
         return ok({ ...finalVerdict(policy, asked), policy, review: said } satisfies RecordedDecision);
       }
     },
@@ -967,9 +1015,12 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
       handler: async (ctx) => {
         if (!prior<{ pushed?: string }>(ctx, "push")?.pushed) return skipped("nothing was pushed");
         const bodyFile = join(dir, "pr-body.md");
+        const triage = prior<TriageResult>(ctx, "triage");
+        const decision = prior<RecordedDecision>(ctx, "decision")!;
+        const team = { ...(triage ? { triage: recordTriage(triage) } : {}), ...(decision.review ? { review: decision.review } : {}) };
         writeFileSync(
           bodyFile,
-          renderPrBody({ run: run.state, baseline: a.baseline, item: a.item, task: a.task, attempt: a.attempt, tier: a.tier, tirion: tirionOf(ctx), evidence: evidenceOf(ctx), decision: prior<Decision>(ctx, "decision")!, verifyProjectKey: verifyKey, sonarHost: config.sonar.hostUrl }),
+          renderPrBody({ run: run.state, baseline: a.baseline, item: a.item, task: a.task, attempt: a.attempt, tier: a.tier, tirion: tirionOf(ctx), evidence: evidenceOf(ctx), decision, team, verifyProjectKey: verifyKey, sonarHost: config.sonar.hostUrl }),
           "utf8"
         );
         const pr = await ports.github.openPullRequest({
@@ -1017,10 +1068,7 @@ function absorbReceipt(attempt: AttemptRecord, receipt: OmegaDurableTaskEpochRec
     if (t.model) attempt.model = t.model;
   }
   const triage = result<TriageResult>("triage");
-  if (triage) {
-    const { trace: _trace, ...kept } = triage;
-    attempt.team = { triage: kept as TeamTriage };
-  }
+  if (triage) attempt.team = { triage: recordTriage(triage) };
   const decision = result<RecordedDecision>("decision");
   if (decision) attempt.decision = decision;
   const commit = result<{ commit?: string }>("commit");

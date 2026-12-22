@@ -47,6 +47,9 @@ export interface ActiveStep {
 
 const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
 
+/** The tools of the repair agent that change a file. */
+export const EDIT_TOOLS: ReadonlySet<string> = new Set(["apply_patch", "write_file"]);
+
 /**
  * What the repair agent had done, from its event stream. Only calls that came back successfully
  * count: an edit that was just starting when the run stopped may never have reached the file.
@@ -57,21 +60,22 @@ export function agentProgress(eventsFile: string): AgentProgress {
   for (const line of read(eventsFile).split("\n")) {
     if (!line.includes('"tool_call_')) continue;
     try {
-      const { type, data } = JSON.parse(line) as { type: string; data: { call_id: string; name?: string; status?: string; arguments?: { operations?: { path?: string }[] } } };
-      if (type === "tool_call_started") open.set(data.call_id, { name: data.name ?? "", files: (data.arguments?.operations ?? []).flatMap((o) => (o.path ? [o.path] : [])) });
+      const { type, data } = JSON.parse(line) as { type: string; data: { call_id: string; name?: string; status?: string; arguments?: { operations?: { path?: string }[]; path?: string } } };
+      // apply_patch names its files in `operations`, write_file in `path`.
+      if (type === "tool_call_started") open.set(data.call_id, { name: data.name ?? "", files: data.name === "write_file" ? (data.arguments?.path ? [data.arguments.path] : []) : (data.arguments?.operations ?? []).flatMap((o) => (o.path ? [o.path] : [])) });
       if (type !== "tool_call_completed") continue;
       const call = open.get(data.call_id);
       open.delete(data.call_id);
       if (!call || data.status !== "Success") continue;
       if (call.name === "read_slice") out.reads += 1;
-      if (call.name !== "apply_patch") continue;
+      if (!EDIT_TOOLS.has(call.name)) continue;
       out.edits += 1;
       for (const file of call.files) if (!out.files.includes(file)) out.files.push(file);
     } catch {
       // a line cut off mid-write
     }
   }
-  if ([...open.values()].some((c) => c.name === "apply_patch")) out.midEdit = true;
+  if ([...open.values()].some((c) => EDIT_TOOLS.has(c.name))) out.midEdit = true;
   return out;
 }
 
@@ -116,9 +120,11 @@ const DOING: Record<string, string> = {
   "baseline-tests": "running your tests before touching anything",
   "baseline-scan": "waiting for the SonarQube scan",
   "verify-baseline": "taking the “before” scan",
+  triage: "the agent team was working out a plan for the fix",
   repair: "Tirion was writing the fix",
   tests: "running your tests on the fix",
   verify: "SonarQube was checking the fix",
+  review: "the agent team was reviewing the fix",
   wait: "on a break between fixes"
 };
 

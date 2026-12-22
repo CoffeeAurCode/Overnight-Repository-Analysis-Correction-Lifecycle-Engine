@@ -27,10 +27,12 @@ import {
   type ProviderFactory,
   type Sleep
 } from "./models.ts";
+import { firstSentence, LiveReport, type TeamAnswer, type TeamEventSink } from "./live.ts";
 import { INSTRUCTIONS, renderPrepareInput, renderReviewInput, type RepairFinding, type ReviewInput } from "./prompts.ts";
 
 export type { RepairFinding, ReviewInput } from "./prompts.ts";
 export type { WorkOrder } from "./answers.ts";
+export type { TeamAnswer, TeamEvent, TeamEventSink } from "./live.ts";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 /** When Claude is asked, this much of the call's time is kept back for the Groq models behind it. */
@@ -63,6 +65,11 @@ export interface TeamOptions {
   sleep?: Sleep;
   /** Hard cap on model requests per call, failed ones included. Default 8. */
   maxRequests?: number;
+  /**
+   * Told of each thing as it happens: an agent's turn begins or ends, a model fails, a handoff is carried out,
+   * the team answers or cannot. It may throw or fail: the call never notices.
+   */
+  onEvent?: TeamEventSink;
 }
 
 // ------------------------------------------------------------------------------------- Trace
@@ -205,7 +212,7 @@ interface Outcome<T> {
  */
 async function converse<T>(
   options: TeamOptions,
-  conversation: { entry: AgentRole; input: string; wideInput?: string; retryLeft: boolean; roles: AgentRole[]; interpret: (final: Final) => Interpreted<T>; dropped: () => string[] }
+  conversation: { entry: AgentRole; input: string; wideInput?: string; retryLeft: boolean; roles: AgentRole[]; interpret: (final: Final) => Interpreted<T>; answer: (value: T) => TeamAnswer; dropped: () => string[] }
 ): Promise<Outcome<T>> {
   const now = options.now ?? Date.now;
   const startedAt = now();
@@ -221,7 +228,16 @@ async function converse<T>(
   const handoffs: HandoffTrace[] = [];
   const fullChain: string[] = [];
   let repairTried = false;
+  let lastAgent: string = conversation.entry;
   const trace = () => buildTrace(calls, handoffs, startedAt, now(), conversation.dropped(), repairTried);
+  // What is reported live comes from the same records as the trace: a turn is what the trace calls an agent.
+  const live = new LiveReport(options.onEvent, calls, (upTo) => buildTrace(calls.slice(0, upTo), [], 0, 0, [], false).agents.at(-1));
+  /** The call is over: the last agent's turn ends, then the team says what it concluded, or why it could not. */
+  const finish = (result: Outcome<T>["result"]): Outcome<T> => {
+    live.close();
+    live.emit(result.ok ? { type: "agent.answer", agent: lastAgent, answer: conversation.answer(result.value) } : { type: "agent.unavailable", reason: result.reason });
+    return { result, trace: trace() };
+  };
   try {
     const deadline = startedAt + timeoutMs;
     const groq = groqProviderFactory(baseMs);
@@ -243,6 +259,7 @@ async function converse<T>(
       signal: controller.signal,
       now,
       calls,
+      report: live,
       deadline,
       sleep: options.sleep ?? realSleep,
       maxRequests: options.maxRequests ?? MAX_REQUESTS,
@@ -272,6 +289,7 @@ async function converse<T>(
     const step = async (agentId: AgentRole, input: string, history?: Message[]): Promise<{ final: Final; messages: Message[] }> => {
       const observedBefore = observed().length;
       const output = await abortable(app.run(agentId, input, { maxHandoffs: MAX_HANDOFFS, signal: controller.signal, ...(history ? { history } : {}) }), controller.signal);
+      lastAgent = output.agentId;
       const meta = (output.metadata ?? {}) as { handoffChain?: unknown; handoffBlocked?: unknown };
       const chain = Array.isArray(meta.handoffChain) ? meta.handoffChain.filter((id): id is string => typeof id === "string") : [output.agentId];
       const reported = reportedReasons(output.messages, chain.length - 1);
@@ -296,12 +314,12 @@ async function converse<T>(
       ({ final, messages } = await step(final.agent as AgentRole, note, history));
       interpreted = conversation.interpret(final);
     }
-    if (!interpreted.ok) return { result: { ok: false, reason: `no valid answer after one repair try: ${interpreted.error}` }, trace: trace() };
-    return { result: { ok: true, value: interpreted.value }, trace: trace() };
+    if (!interpreted.ok) return finish({ ok: false, reason: `no valid answer after one repair try: ${interpreted.error}` });
+    return finish({ ok: true, value: interpreted.value });
   } catch (error) {
     const timedOut = controller.signal.aborted;
     const reason = findCap(error) ? `the request cap was reached (${options.maxRequests ?? MAX_REQUESTS} model requests) without a usable answer` : timedOut ? `timed out after ${timeoutMs} ms` : scrub(error instanceof Error ? error.message : String(error));
-    return { result: { ok: false, reason }, trace: trace() };
+    return finish({ ok: false, reason });
   } finally {
     clearTimeout(timer);
   }
@@ -326,6 +344,7 @@ export async function prepareRepair(input: RepairFinding, options: TeamOptions =
       input: renderPrepareInput(input),
       retryLeft: false,
       dropped: () => dropped,
+      answer: (value) => (value.kind === "work_order" ? { kind: "work_order", approach: firstSentence(value.order.approach) } : { kind: "needs_person", reason: value.reason }),
       interpret: (final) => {
         if (final.surfaced) return { ok: false, error: `${final.agent} asked for a handoff that was not carried out` };
         if (final.agent === "scout") {
@@ -364,6 +383,7 @@ export async function reviewRepair(input: ReviewInput, options: TeamOptions = {}
       ...(claudeVerifies ? { wideInput: renderReviewInput(input, { handoff: retryLeft, wide: true }) } : {}),
       retryLeft,
       dropped: () => dropped,
+      answer: (value) => (value.kind === "rework" ? { kind: "rework", approach: firstSentence(value.order.approach) } : { kind: value.kind, reasons: value.reasons }),
       interpret: (final) => {
         if (final.surfaced) return { ok: false, error: `${final.agent} asked for a handoff that was not carried out` };
         if (final.agent === "verifier") {

@@ -6,7 +6,9 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { ModelProvider, ModelResponse } from "@future-agi/omega-core";
 import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult } from "../src/agents/index.ts";
+import type { OracleConfig } from "../src/config.ts";
 import { verifyLedger } from "../src/evidence/ledger.ts";
 import { checkAgentTeam, startRun } from "../src/run/driver.ts";
 import { realPorts, type Ports } from "../src/run/ports.ts";
@@ -22,6 +24,8 @@ interface Night {
   script?: Record<string, Behaviour[]>;
   maxRepairs?: number;
   agentsEnabled?: boolean;
+  /** The team itself, built once the config is known (the real team on scripted models, or a stand-in that reports). Replaces `prepare` and `review`. */
+  team?: (config: OracleConfig) => Ports["team"];
 }
 
 /** A whole run with the team scripted by `prepare` and `review`; by default one issue (ISSUE-A) is attempted. */
@@ -43,7 +47,7 @@ async function night(options: Night = {}) {
       return options.review ? options.review(input, reviewed.length) : teamUnavailable("scripted: unavailable");
     }
   };
-  world.ports.team = team;
+  world.ports.team = options.team ? options.team(config) : team;
   const { runDir, state } = await startRun({ config, ports: world.ports, skipPreflight: true, handleSignals: false, print: () => undefined, observe: { console: null } });
   return { dir, world, runDir, state, log: events(runDir), prepared, reviewed };
 }
@@ -205,6 +209,146 @@ test("the agent events match the trace one to one, and no key reaches the log", 
     if (saved === undefined) delete process.env.GROQ_API_KEY;
     else process.env.GROQ_API_KEY = saved;
   }
+});
+
+// ------------------------------------------------------------------ the real team, reporting live
+
+const usage = { inputTokens: 100, outputTokens: 20, totalTokens: 120 };
+const say = (content: string): ModelResponse => ({ content, usage });
+const handTo = (to: string, reason: string): ModelResponse => ({ content: "", toolCalls: [{ id: `call-${to}`, name: "omega_handoff", arguments: { agent: to, reason } }], usage });
+const CONFIRM = '{"verdict":"confirm","reasons":[]}';
+const limited = (text = "429 Too Many Requests: rate limit reached") => Object.assign(new Error(text), { status: 429 });
+
+/** The real team (prepareRepair and reviewRepair) on scripted models, behind the real ports. */
+const realTeam = (script: (call: { agent: string; model: string }) => ModelResponse) => (config: OracleConfig): Ports["team"] => {
+  const providerFor = (model: string): ModelProvider => ({ id: model, supports: ["text"], generate: async (request) => script({ agent: request.agent.id, model }) });
+  return realPorts(config, {} as SonarClient, "token", { GROQ_API_KEY: "test-key-0123456789" }, { providerFor }).team;
+};
+const forward = ({ agent }: { agent: string }): ModelResponse => (agent === "scout" ? handTo("planner", "small local fix") : agent === "planner" ? handTo("engineer", "delete the unused line") : agent === "engineer" ? say(JSON.stringify(ORDER)) : say(CONFIRM));
+
+/** The team's events in the evidence log, one short line each: step, event, who. */
+const story = (log: { type: string; data: Record<string, unknown> }[], step?: string) =>
+  log
+    .filter((e) => e.type.startsWith("agent.") && (!step || e.data.step === step))
+    .map((e) => [e.data.step, e.type.slice(6), e.data.agent ?? (e.data.from ? `${e.data.from}>${e.data.to}` : undefined), e.data.kind].filter(Boolean).join(" "));
+
+test("the real team's events are in the evidence log once each, in order, and they reach the report and the pull request", { timeout: 120_000 }, async () => {
+  const { state, runDir, log } = await night({
+    team: realTeam((call) => {
+      if (call.agent === "scout" && call.model === "groq:openai/gpt-oss-20b") throw limited();
+      return forward(call);
+    })
+  });
+  assert.deepEqual(story(log), [
+    "triage started scout", "triage fallback scout", "triage turn scout", "triage handoff scout>planner",
+    "triage started planner", "triage turn planner", "triage handoff planner>engineer",
+    "triage started engineer", "triage turn engineer", "triage answer engineer work_order",
+    "review started verifier", "review turn verifier", "review answer verifier confirm"
+  ]);
+  const agent = log.filter((e) => e.type.startsWith("agent."));
+  assert.ok(agent.every((e) => e.data.issue === "ISSUE-A" && e.data.attempt === 1));
+  const fallback = agent.find((e) => e.type === "agent.fallback")!.data;
+  assert.deepEqual([fallback.model, fallback.next], ["groq:openai/gpt-oss-20b", "groq:openai/gpt-oss-120b"]);
+  assert.match(String(fallback.reason), /429/);
+  assert.equal(agent.find((e) => e.type === "agent.started")!.data.model, "groq:openai/gpt-oss-20b", "the model that was asked first");
+  const turns = agent.filter((e) => e.type === "agent.turn");
+  assert.equal(turns[0]!.data.model, "groq:openai/gpt-oss-120b", "the model that answered");
+  assert.deepEqual(turns[0]!.data.fallbacks, [{ model: "groq:openai/gpt-oss-20b", error: fallback.reason }]);
+  assert.deepEqual(agent.find((e) => e.type === "agent.answer")!.data.approach, ORDER.approach);
+  // Time order: an agent starts after the one before it ended, and each event is in the log before the next step's.
+  const seq = log.map((e) => e.type);
+  assert.ok(seq.indexOf("agent.answer") < seq.indexOf("tirion.started"));
+  assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+
+  // The morning report and the pull request say what the team did, and do not call it proof.
+  const a = state.issues["ISSUE-A"]!;
+  const report = readFileSync(join(runDir, "report.md"), "utf8");
+  assert.match(report, /\*\*Agent team:\*\* Planned by the agent team \(Scout on groq:openai\/gpt-oss-120b, Planner on groq:openai\/gpt-oss-120b, Engineer on groq:openai\/gpt-oss-120b\): Remove the unused variable in area\(\) and nothing else\. The Verifier \(on groq:openai\/gpt-oss-120b\) saw nothing to object to\. That is a second opinion on the evidence, not proof that the fix is right\./);
+  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /Planned by the agent team[^<]*The Verifier \(on groq:openai\/gpt-oss-120b\)/);
+  const body = readFileSync(join(a.attempts[0]!.evidenceDir, "pr-body.md"), "utf8");
+  assert.match(body, /## The agent team\n\n- Planned by the agent team \(Scout on .*\n- The Verifier \(on groq:openai\/gpt-oss-120b\) saw nothing to object to/);
+  assert.doesNotMatch(body + report, /Verifier (proves|has proven|verified that)/i);
+});
+
+test("a rework is reported turn by turn, and the next attempt, which asks no model for its plan, reports no planning", { timeout: 120_000 }, async () => {
+  let verifier = 0;
+  let engineer = 0;
+  const { state, log } = await night({
+    script: { "ISSUE-A": ["break", "fix"] },
+    team: realTeam((call) => {
+      if (call.agent === "verifier") return (verifier += 1) === 1 ? handTo("planner", "a test broke") : say(CONFIRM);
+      if (call.agent === "engineer") return say(JSON.stringify((engineer += 1) === 1 ? ORDER : OTHER_ORDER));
+      return forward(call);
+    })
+  });
+  assert.equal(state.issues["ISSUE-A"]!.status, "verified");
+  const first = log.filter((e) => e.data.attempt === 1 && e.type.startsWith("agent.") && e.data.step === "review");
+  assert.deepEqual(story(first), [
+    "review started verifier", "review turn verifier", "review handoff verifier>planner",
+    "review started planner", "review turn planner", "review handoff planner>engineer",
+    "review started engineer", "review turn engineer", "review answer engineer rework"
+  ]);
+  assert.equal(first.at(-1)!.data.approach, OTHER_ORDER.approach);
+  const second = log.filter((e) => e.data.attempt === 2 && e.type.startsWith("agent."));
+  assert.deepEqual(story(second), ["review started verifier", "review turn verifier", "review answer verifier confirm"]);
+});
+
+test("a doubt is reported with its reasons, and the report shows them for the escalated fix", { timeout: 120_000 }, async () => {
+  const { state, runDir, log } = await night({ team: realTeam((call) => (call.agent === "verifier" ? say('{"verdict":"doubt","reasons":["the early return hides an error","no test covers it"]}') : forward(call))) });
+  assert.equal(state.issues["ISSUE-A"]!.status, "escalated");
+  const answer = log.find((e) => e.type === "agent.answer" && e.data.step === "review")!;
+  assert.deepEqual([answer.data.kind, answer.data.reasons], ["doubt", ["the early return hides an error", "no test covers it"]]);
+  const report = readFileSync(join(runDir, "report.md"), "utf8");
+  assert.match(report, /\*\*Agent team, attempt 1:\*\* Planned by the agent team .* The Verifier \(on [^)]*\) doubted the fix, so a person has to look at it: the early return hides an error; no test covers it\./);
+  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /doubted the fix, so a person has to look at it: the early return hides an error; no test covers it/);
+});
+
+test("the Scout sending an issue to a person is reported as such, and the report names the Scout's model", { timeout: 120_000 }, async () => {
+  const { runDir, log } = await night({ team: realTeam(() => say('{"decision":"needs_person","reason":"this needs a design decision"}')) });
+  assert.deepEqual(story(log), ["triage started scout", "triage turn scout", "triage answer scout needs_person"]);
+  assert.match(readFileSync(join(runDir, "report.md"), "utf8"), /The Scout \(on groq:openai\/gpt-oss-20b\) said a person should look at this: this needs a design decision/);
+});
+
+test("unavailable is reported once with a scrubbed reason, whether the models failed or all of them were resting", { timeout: 120_000 }, async () => {
+  const secret = ["gsk", "liveunavailable0123456789"].join("_");
+  const saved = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = secret;
+  try {
+    const { runDir, log } = await night({
+      team: realTeam(() => {
+        throw limited(`429 rate limit for key ${secret}`);
+      })
+    });
+    assert.deepEqual(story(log), [
+      "triage started scout", "triage fallback scout", "triage fallback scout", "triage fallback scout", "triage turn scout", "triage unavailable",
+      // every model rests after its 429: the verifier has nobody to ask, so nothing starts
+      "review unavailable"
+    ]);
+    const fallbacks = log.filter((e) => e.type === "agent.fallback");
+    assert.deepEqual(fallbacks.map((e) => e.data.next), ["groq:openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b", undefined]);
+    assert.ok(fallbacks.every((e) => String(e.data.reason).includes("[redacted]")));
+    assert.equal(readFileSync(join(runDir, "events.jsonl"), "utf8").includes(secret), false);
+    assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
+  } finally {
+    if (saved === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = saved;
+  }
+});
+
+test("whatever a team did not report while it ran is written from its trace afterwards, and nothing twice", { timeout: 120_000 }, async () => {
+  const trace = traceOf(["scout", "planner", "engineer"], FORWARD_HANDOFFS);
+  const { log } = await night({
+    team: () => ({
+      // A team that reported only the Scout's turn before it gave its result.
+      prepare: async (_finding, onEvent) => {
+        await onEvent?.({ type: "agent.turn", turn: trace.agents[0]! });
+        return { kind: "work_order", order: ORDER, trace };
+      },
+      review: async () => confirm()
+    })
+  });
+  assert.deepEqual(story(log, "triage"), ["triage turn scout", "triage turn planner", "triage turn engineer", "triage handoff scout>planner", "triage handoff planner>engineer"]);
+  assert.equal(log.filter((e) => e.type === "agent.turn" && e.data.step === "triage").length, 3);
 });
 
 test("without GROQ_API_KEY the real team ports say unavailable instead of failing", async () => {

@@ -7,7 +7,9 @@
 
 import { createProviderFromModel, type ModelProvider, type ModelRequest, type ModelResponse } from "@future-agi/omega-core";
 
-export type AgentRole = "scout" | "planner" | "engineer" | "verifier";
+import type { AgentRole } from "./names.ts";
+
+export type { AgentRole } from "./names.ts";
 
 /** Free-tier models, one chain per agent: its own model first, then the others. */
 export const DEFAULT_MODELS: Record<AgentRole, string[]> = {
@@ -136,6 +138,17 @@ export function waitHint(error: unknown): number | undefined {
   return Math.ceil(total);
 }
 
+/**
+ * What a chain tells the live report (see live.ts) while it works. Neither method may throw, and neither
+ * changes what the chain does.
+ */
+export interface ChainReport {
+  /** A model is about to be asked; `record` is the newest of `calls`. */
+  asking(record: ModelCallRecord): void;
+  /** A model failed; `next` is the model that is asked in its place (the same one again after a wait), if any. */
+  failed(record: ModelCallRecord, next: string | undefined): void;
+}
+
 export interface ChainOptions {
   models: Record<AgentRole, string[]>;
   providerFor: ProviderFactory;
@@ -149,6 +162,8 @@ export interface ChainOptions {
   maxRequests: number;
   /** What this model is sent: the request as Omega built it, or a variant for this model (the verifier's wider input for Claude). */
   requestFor?: (model: string, request: ModelRequest) => ModelRequest;
+  /** Told when a model is asked and when one fails, so the call can be followed as it happens. */
+  report?: ChainReport;
 }
 
 /** The id the agents name as their model; the runtime looks the provider up by it. */
@@ -173,7 +188,13 @@ export function chainProvider(role: AgentRole, options: ChainOptions): ModelProv
     supports: ["text"],
     async generate(request: ModelRequest): Promise<ModelResponse> {
       const failures: string[] = [];
-      for (const model of options.models[role]) {
+      const chain = options.models[role];
+      /** The model asked after a failure of the one at `index`: the next that is not resting, unless the cap or the clock ends the call first. */
+      const askedAfter = (index: number): string | undefined => {
+        if (options.signal.aborted || options.calls.length >= options.maxRequests) return undefined;
+        return chain.slice(index + 1).find((m) => (options.cooldowns.get(m) ?? 0) <= options.now());
+      };
+      for (const [index, model] of chain.entries()) {
         if (options.signal.aborted) throw new Error("the time limit for the agent team ran out");
         const restingUntil = options.cooldowns.get(model) ?? 0;
         if (restingUntil > options.now()) {
@@ -186,6 +207,7 @@ export function chainProvider(role: AgentRole, options: ChainOptions): ModelProv
           const started = options.now();
           const record: ModelCallRecord = { agent: role, model, ok: false, durationMs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
           options.calls.push(record);
+          options.report?.asking(record);
           let wait: number | undefined;
           try {
             const response = await abortable(providerOf(model).generate(options.requestFor?.(model, request) ?? request), options.signal);
@@ -202,11 +224,15 @@ export function chainProvider(role: AgentRole, options: ChainOptions): ModelProv
           } catch (error) {
             record.error = errorText(error);
             failures.push(`${model}: ${record.error}`);
-            if (options.signal.aborted) throw error;
+            if (options.signal.aborted) {
+              options.report?.failed(record, undefined);
+              throw error;
+            }
             const rest = restFor(error);
             const hint = rest > 0 ? waitHint(error) : undefined;
             if (attempt === 0 && hint !== undefined && hint <= MAX_WAIT_MS && options.now() + hint < options.deadline) wait = hint;
             else if (rest > 0) options.cooldowns.set(model, options.now() + Math.max(rest, hint ?? 0));
+            options.report?.failed(record, wait !== undefined && options.calls.length < options.maxRequests ? model : askedAfter(index));
           } finally {
             record.durationMs = options.now() - started;
           }
