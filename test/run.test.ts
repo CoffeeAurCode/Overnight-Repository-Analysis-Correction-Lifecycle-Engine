@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { verifyLedger } from "../src/evidence/ledger.ts";
 import { startRun } from "../src/run/driver.ts";
 import type { RunState } from "../src/run/state.ts";
@@ -101,48 +99,6 @@ test("a bug pushed during the run is picked up by the next re-sync, ranked as ne
   const ranked = log.filter((x) => x.type === "queue.ranked");
   assert.deepEqual(ranked.at(-1)!.data.added, ["ISSUE-E"]);
   assert.equal(verifyLedger(join(runDir, "events.jsonl")).ok, true);
-});
-
-test("killed mid-repair with SIGKILL, the run resumes from Omega's journal without re-running the interrupted repair", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-"));
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), dir], { stdio: ["ignore", "ignore", "pipe"] });
-  let stderr = "";
-  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
-  const runsDir = join(dir, "runs");
-  const findRun = () => (existsSync(runsDir) ? readdirSync(runsDir).find((d) => d !== "repos") : undefined);
-  const started = Date.now();
-  for (;;) {
-    const run = findRun();
-    if (run && existsSync(join(runsDir, run, "events.jsonl")) && readFileSync(join(runsDir, run, "events.jsonl"), "utf8").includes('"type":"tirion.started"')) break;
-    if (child.exitCode !== null) throw new Error(`the child exited early: ${stderr}`);
-    if (Date.now() - started > 90_000) throw new Error(`the child never reached the repair: ${stderr}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  child.kill("SIGKILL");
-  await new Promise((r) => child.once("exit", r));
-  const runDir = join(runsDir, findRun()!);
-  const before = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
-  assert.equal(before.issues["ISSUE-A"]!.status, "in_progress");
-
-  const repo = createRepo(dir);
-  const world = makeWorld({ "ISSUE-A": ["fix"], "ISSUE-B": ["fix"], "ISSUE-C": ["fix"] }, "2026-12-20T23:00:00.000Z");
-  const lines: string[] = [];
-  const { state } = await startRun({ config: worldConfig(dir, repo), resumeDir: runDir, ports: world.ports, handleSignals: false, print: () => undefined, observe: { console: (l) => lines.push(l) } });
-  assert.ok(lines.some((l) => /run resumed/.test(l)));
-
-  const a = state.issues["ISSUE-A"]!;
-  assert.equal(a.attempts[0]!.counted, false);
-  assert.match(a.attempts[0]!.interrupted!, /abandoned rather than re-run/);
-  assert.equal(a.attempts[1]!.decision?.verdict, "accept");
-  assert.equal(a.status, "verified");
-  assert.deepEqual(world.calls.tirion.map((c) => c.issue), ["ISSUE-A", "ISSUE-B", "ISSUE-C"], "the interrupted repair was not re-sent");
-  assert.equal(world.calls.scans.includes(`${PROJECT}@main`), false, "the baseline analyses were replayed from the journal, not repeated");
-  assert.equal(world.testRuns.some((r) => r.label.startsWith("baseline")), false, "so were the baseline test runs");
-
-  const v = verifyLedger(join(runDir, "events.jsonl"));
-  assert.equal(v.ok, true, v.errors.join("; "));
-  assert.equal(v.writers.length, 2);
-  assert.ok(events(runDir).some((e) => e.type === "attempt.interrupted"));
 });
 
 test("the HTML report is self-contained, escapes repo text, and adapts to a night without fixes", async () => {

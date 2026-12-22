@@ -236,9 +236,13 @@ export class Dashboard {
     process.stdin.off("data", this.onKey);
     process.stdout.off("resize", this.onResize);
     process.off("exit", this.close);
-    process.stdin.setRawMode?.(false);
-    process.stdin.pause();
-    process.stdout.write(`\x1b[0m\x1b[?25h\x1b[?1049l${farewell(this.feed, this.runDir(), process.stdout.columns ?? 80, this.watching)}`);
+    try {
+      process.stdin.setRawMode?.(false);
+      process.stdin.pause();
+      process.stdout.write(`\x1b[0m\x1b[?25h\x1b[?1049l${farewell(this.feed, this.runDir(), process.stdout.columns ?? 80, this.watching)}`);
+    } catch {
+      // The terminal itself is gone.
+    }
   };
 
   private onResize = (): void => {

@@ -2,7 +2,7 @@
 // every attempt, written atomically after each change. Omega's durable-task journal holds the
 // step results themselves; this file is what the report and a resumed run read.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Decision, RepairEvidence } from "../pipeline/decide.ts";
 import type { RankFactors } from "../pipeline/prioritise.ts";
@@ -113,6 +113,8 @@ export interface RunState {
   baselines: BaselineRecord[];
   lastSyncAt?: string;
   queue: string[];
+  /** The baseline epoch the queue was last built from; behind `baselines` only if a crash came in between. */
+  queueEpoch?: string;
   issues: Record<string, IssueRecord>;
   deferred: DeferredRecord[];
   providers: ProviderState;
@@ -123,7 +125,14 @@ export interface RunState {
 export function saveState(path: string, state: RunState): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.tmp`;
-  writeFileSync(temp, JSON.stringify(state, null, 2), "utf8");
+  // On disk before it replaces the old file: a power cut must never leave an empty state.
+  const fd = openSync(temp, "w");
+  try {
+    writeFileSync(fd, JSON.stringify(state, null, 2), "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   renameSync(temp, path);
 }
 

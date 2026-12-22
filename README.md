@@ -50,7 +50,9 @@ The Free plan only lets you read results for the main branch, so the usual "anal
 
 ### Crash-safe without spending model quota twice
 
-Each stage is an Omega durable-task step, checkpointed to a journal, so a resumed run replays recorded results instead of redoing them. A Tirion step that was running when the process died is never re-sent, because it may already have spent quota. The attempt is closed as interrupted and a new one starts. One of the tests kills a run with SIGKILL mid-repair and resumes it.
+Each stage is an Omega durable-task step, checkpointed to a journal, so a resumed run replays recorded results instead of redoing them. A Tirion step that was running when the process died is never re-sent, because it may already have spent quota. The attempt is closed as interrupted and a new one starts.
+
+To see it, pull the plug: close the terminal, or kill the `node` process, while a run is working. Then run `node bin/oracle.mjs resume`. The dashboard lists the finished steps it is not repeating and starts again at the one that was cut off. It first ends any test suite or repair the dead run left behind, and it refuses to resume a run that is still alive. A step is the unit: a scan or test run that was halfway starts over, everything before it does not. `test/crash.test.ts` kills real runs with SIGKILL during setup, during a repair, and while a finished repair is being checked.
 
 ### A flaky test can't sink a repair
 
@@ -150,7 +152,7 @@ node bin/oracle.mjs status  runs/<run-id>    # phase, current issue and step, co
 node bin/oracle.mjs watch   runs/<run-id>    # the same dashboard, from another terminal
 node bin/oracle.mjs replay  runs/<run-id>    # play a past run back at 60x (--speed 200)
 node bin/oracle.mjs stop    runs/<run-id>    # finish the current step, then write the report
-node bin/oracle.mjs resume  runs/<run-id>    # continue after a crash or a hard stop
+node bin/oracle.mjs resume                   # continue the latest run after a crash or a hard stop
 node bin/oracle.mjs report  runs/<run-id>    # rebuild report.md / report.html
 node bin/oracle.mjs verify-log runs/<run-id> # recompute the evidence log's hash chain
 ```

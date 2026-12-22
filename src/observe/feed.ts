@@ -133,6 +133,8 @@ const QUIET_STEP: Record<string, string> = {
   push: "Pushed the branch"
 };
 
+const KEPT = "already done, not repeating it";
+
 const TAGGED = (item: FeedItem, step: string) => item.lines.find((l) => l.step === step && !l.nested);
 
 export class NightFeed {
@@ -175,6 +177,26 @@ export class NightFeed {
     return item;
   }
 
+  /** Finished steps a resumed run will not repeat. */
+  private kept(item: FeedItem, steps: unknown): void {
+    for (const step of Array.isArray(steps) ? steps.map(String) : []) {
+      const text = STEP_TEXT[step]?.[1] ?? QUIET_STEP[step];
+      if (text) item.lines.push({ tone: "ok", text, note: KEPT, step, ...(STEP_TEXT[step] ? {} : { detail: true }) });
+    }
+  }
+
+  /** Marks what was running when the run died, so an old line does not keep spinning. */
+  private cutOff(): void {
+    for (const item of this.items) {
+      if (item.state === "run") item.state = "warn";
+      for (const line of item.lines) {
+        if (line.tone !== "run") continue;
+        delete line.progress;
+        Object.assign(line, { tone: "warn", text: `Cut off: ${line.text}`, note: "" });
+      }
+    }
+  }
+
   /** One preflight check, as soon as its answer is known. */
   onCheck(check: CheckResult, at: string): void {
     let item = this.items.find((i) => i.key === "checks");
@@ -200,9 +222,22 @@ export class NightFeed {
         this.repo = clean(str((d.target as Data | undefined)?.repo).split("/").pop() || this.repo);
         this.baselineRuns = num(((d.config as Data | undefined)?.tests as Data | undefined)?.baselineRuns) || 1;
         if (entry.type === "run.resumed") {
-          if (this.current?.state === "run") this.current.state = "warn";
-          this.open(`resumed-${at}`, at, "Picking up where I left off", "info");
+          this.cutOff();
+          this.current = this.attempt = this.flash = undefined;
+          this.open(`resumed-${at}`, at, "I’m back. Picking up where I left off", "info");
         }
+        break;
+      }
+      case "run.orphans_ended":
+        this.items.at(-1)?.lines.push({ tone: "ok", text: `Cleaned up ${plural(num(d.count), "leftover process", "leftover processes")} from before` });
+        break;
+      case "run.recovery": {
+        const again = Array.isArray(d.startingAgain) ? d.startingAgain : [];
+        const unfinished = !this.statuses.size || again.length > 0;
+        this.current = this.open(`setup:${str(d.epoch)}`, at, unfinished ? `Getting to know ${this.repo}, continued` : `I already know ${this.repo}`, unfinished ? "run" : "ok");
+        this.kept(this.current, d.alreadyDone);
+        const t = this.tally;
+        if (t.total - t.left > 0) this.current.lines.push({ tone: "ok", text: `${plural(t.total - t.left, "problem")} already handled`, note: KEPT });
         break;
       }
       case "preflight": {
@@ -268,6 +303,7 @@ export class NightFeed {
         this.waiting = this.flash = undefined;
         const item = this.open(`attempt:${key}#${n}`, at, `Fix ${Math.min(t.total, t.total - t.left + 1)} of ${t.total}: ${file}${info?.line ? `:${info.line}` : ""}${n > 1 ? ` (try ${n})` : ""}`);
         if (info?.message) item.lines.push({ tone: "text", text: clean(info.message) });
+        if (entry.type === "attempt.resumed") this.kept(item, d.alreadyDone);
         this.current = item;
         break;
       }

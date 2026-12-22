@@ -59,6 +59,13 @@ export function describeEvent(entry: Pick<LedgerEntry, "type" | "data">, options
       return options.heartbeats ? `  ♥ ${s(d.activity)}${d.runningForSeconds !== undefined ? ` (${s(d.runningForSeconds)} s)` : d.until ? ` until ${s(d.until)}` : ""}` : undefined;
     case "run.stop_requested":
       return `stop requested (${s(d.by)}): finishing the current step`;
+    case "run.recovery": {
+      const done = Array.isArray(d.alreadyDone) ? d.alreadyDone : [];
+      const again = Array.isArray(d.startingAgain) ? d.startingAgain : [];
+      return `recovered ${s(d.epoch)}: ${done.length} steps already done, not repeated (${done.join(", ")})${again.length ? `; starting again: ${again.join(", ")}` : ""}`;
+    }
+    case "run.orphans_ended":
+      return `ended ${s(d.count)} leftover process(es) of the interrupted run`;
     case "run.killed":
       return `stopped at once (${s(d.signal)}): \`oracle resume\` continues from here`;
     case "run.error":

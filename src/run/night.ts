@@ -17,7 +17,7 @@
 //   main branch of the same public verification project and compared (see verify/sonar-diff.ts).
 //   Only a repair that passes everything is committed, pushed and opened as a pull request.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   FileOmegaDurableTaskJournalStore,
@@ -173,7 +173,60 @@ export async function nextBaselineEpoch(journal: FileOmegaDurableTaskJournalStor
   return `baseline-${epochs.size + 1}`;
 }
 
-export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTaskJournalStore, epoch: string): Promise<Baseline> {
+/** Omega's journal, flushed to disk after every record so a power cut cannot take back a finished step. */
+export class DurableJournal extends FileOmegaDurableTaskJournalStore {
+  private readonly path: string;
+
+  constructor(path: string) {
+    super(path);
+    this.path = path;
+  }
+
+  override async save(...args: Parameters<FileOmegaDurableTaskJournalStore["save"]>): ReturnType<FileOmegaDurableTaskJournalStore["save"]> {
+    const saved = await super.save(...args);
+    const fd = openSync(this.path, "r+");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return saved;
+  }
+}
+
+export interface OpenEpoch {
+  epoch: string;
+  /** Steps with a recorded result: they are replayed, never run again. */
+  done: string[];
+  /** The step that was running when the run died: it starts again from its beginning. */
+  interrupted: string[];
+}
+
+/**
+ * The setup epoch a crash cut short, if there is one. It is continued under the same id, so its
+ * finished steps (test runs, scans) are not repeated. An epoch with a failed step is terminal for
+ * Omega and gets a fresh epoch instead. Every setup step is safe to start again.
+ */
+export async function openSetupEpoch(journal: FileOmegaDurableTaskJournalStore, state: RunState): Promise<OpenEpoch | undefined> {
+  const last = [...new Set((await journal.list({ taskId: "setup" })).map((r) => r.epochId))].sort((a, b) => Number(a.split("-")[1]) - Number(b.split("-")[1])).at(-1);
+  if (!last || state.baselines.some((b) => b.epoch === last)) return undefined;
+  const plan = await planOmegaDurableTaskRecovery({ taskId: "setup", epochId: last, journal, staleAfterMs: 0 });
+  if (plan.failedStepIds.length > 0) return undefined;
+  return { epoch: last, done: await inRunOrder(journal, "setup", last, plan.completedStepIds), interrupted: [...plan.unsafeStartedStepIds] };
+}
+
+/** Omega lists steps by name; people read them in the order they ran. */
+async function inRunOrder(journal: FileOmegaDurableTaskJournalStore, taskId: string, epochId: string, ids: readonly string[]): Promise<string[]> {
+  const at = new Map((await journal.list({ taskId, epochId })).map((r) => [r.stepId, Number((r.metadata as { sequence?: number } | undefined)?.sequence ?? 0)]));
+  return [...ids].sort((a, b) => (at.get(a) ?? 0) - (at.get(b) ?? 0));
+}
+
+/** Notes in the evidence log what a resumed run keeps and what it has to start again. */
+export function logRecovery(run: RunContext, open: OpenEpoch): void {
+  run.ledger.append("run.recovery", { epoch: open.epoch, alreadyDone: open.done, startingAgain: open.interrupted });
+}
+
+export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTaskJournalStore, epoch: string, takeOver: string[] = []): Promise<Baseline> {
   const { config, ports } = run;
   const workDir = config.run.workDir;
   const evidenceDir = join(run.runDir, "baselines", epoch);
@@ -301,7 +354,7 @@ export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTask
     }
   ];
   mkdirSync(evidenceDir, { recursive: true });
-  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: epoch, steps: instrument(run, "setup", { epoch }, steps), journal, claimLeaseMs: CLAIM_LEASE_MS });
+  const receipt = await runOmegaDurableTaskEpoch({ taskId: "setup", epochId: epoch, steps: instrument(run, "setup", { epoch }, steps), journal, claimLeaseMs: CLAIM_LEASE_MS, ...(takeOver.length > 0 ? { takeOverStepIds: takeOver } : {}) });
   for (const step of receipt.steps) {
     run.ledger.append("setup.step", { epoch, step: step.stepId, status: step.status, replayed: step.replayed, ...(step.error ? { error: step.error } : {}) });
   }
@@ -473,6 +526,7 @@ export function mergeQueue(run: RunContext, b: Baseline): void {
     budget: config.run.maxRepairs,
     formula: "score = impact × verifiability ÷ risk (impact ×newCodeBoost for new code)"
   });
+  state.queueEpoch = b.epoch;
   persist(run);
 }
 
@@ -821,8 +875,9 @@ async function resync(run: RunContext, journal: FileOmegaDurableTaskJournalStore
   }
   run.ledger.append("sync.new_commits", { from: current.commit.sha, to: tip.sha, subject: tip.subject });
   try {
-    const epoch = await nextBaselineEpoch(journal);
-    const next = await pinBaseline(run, journal, epoch);
+    const open = await openSetupEpoch(journal, state);
+    if (open) logRecovery(run, open);
+    const next = await pinBaseline(run, journal, open?.epoch ?? (await nextBaselineEpoch(journal)), open?.interrupted);
     recordBaseline(run, next);
     mergeQueue(run, next);
     await ports.git.removeWorktree(current.cloneDir, current.baselineDir, `oracle/${state.runId}/${current.epoch}`).catch(() => undefined);
@@ -930,7 +985,7 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
     }
     takeOver = unsafe;
     attemptBaseline = baseline;
-    run.ledger.append("attempt.resumed", { issue: key, attempt: open.n, recovery: plan.decision, takeOver });
+    run.ledger.append("attempt.resumed", { issue: key, attempt: open.n, recovery: plan.decision, takeOver, alreadyDone: await inRunOrder(journal, `repair:${key}`, open.epochId, plan.completedStepIds) });
   } else {
     // Pace the run, then pick a model tier.
     const notBefore = nextRepairNotBefore(state.lastRepairStartAt ? new Date(state.lastRepairStartAt) : undefined, pace);

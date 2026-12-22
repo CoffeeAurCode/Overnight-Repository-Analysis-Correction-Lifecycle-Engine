@@ -1,6 +1,6 @@
 // The `oracle` command.
 
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ConfigError, loadConfig } from "./config.ts";
 import { verifyLedger } from "./evidence/ledger.ts";
@@ -17,7 +17,7 @@ const HELP = `O.R.A.C.L.E ${ORACLE_VERSION}: Overnight Repository Analysis Corre
 Usage:
   oracle doctor   [--config <file>]          check everything a run needs, spending nothing
   oracle run      [--config <file>] [--plain]  start a run; the terminal becomes its live dashboard
-  oracle resume   <run folder> [--config ..]  continue a run that crashed or was stopped hard
+  oracle resume   [<run folder>] [--config ..]  continue a run that crashed or was stopped hard (default: the latest)
   oracle status   <run folder>               what a run is doing right now, in a few lines
   oracle watch    <run folder> [--plain]     the same dashboard for a run in another terminal
   oracle replay   <run folder> [--speed <n>] play a past run back in the dashboard (default 60x)
@@ -59,6 +59,14 @@ async function watch(dir: string, verbose: boolean): Promise<number> {
     }
     await new Promise((done) => setTimeout(done, 1000));
   }
+}
+
+/** The newest run folder whose run never finished. Run ids start with their time, so names sort by age. */
+function latestUnfinished(workDir: string): string | undefined {
+  if (!existsSync(workDir)) return undefined;
+  const runs = readdirSync(workDir).filter((name) => /^\d{8}-\d{6}Z-/.test(name)).sort();
+  const last = runs.at(-1);
+  return last && loadState(join(workDir, last, "state.json"))?.status === "running" ? join(workDir, last) : undefined;
 }
 
 const wantsDashboard = (args: string[]) => canShowDashboard() && !args.includes("--plain") && !args.includes("--verbose");
@@ -172,9 +180,10 @@ export async function main(argv: string[]): Promise<number> {
         return state.stopReason?.startsWith("preflight failed") ? 1 : 0;
       }
       case "resume": {
-        const dir = positional(rest)[0];
-        if (!dir) throw new ConfigError("oracle resume needs the run folder");
-        await runNight({ config: loadConfig(configPath), resumeDir: resolve(dir) }, rest);
+        const config = loadConfig(configPath);
+        const dir = positional(rest)[0] ?? latestUnfinished(config.run.workDir);
+        if (!dir) throw new ConfigError(`No unfinished run in ${config.run.workDir}`);
+        await runNight({ config, resumeDir: resolve(dir) }, rest);
         return 0;
       }
       case "stop": {

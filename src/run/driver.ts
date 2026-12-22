@@ -4,9 +4,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import type { OracleConfig } from "../config.ts";
-import { prRepoOf } from "../config.ts";
+import { ConfigError, prRepoOf } from "../config.ts";
 import { Ledger, Redactor, verifyLedger, type LedgerEntry } from "../evidence/ledger.ts";
 import { computeMetrics } from "../observe/metrics.ts";
 import { RunObserver } from "../observe/observer.ts";
@@ -19,12 +18,16 @@ import { renderHtml } from "../report/page.ts";
 import { SonarClient } from "../sonar/client.ts";
 import { stableStringify, toJson } from "../util/json.ts";
 import { keepAwake } from "../util/awake.ts";
+import { endProcessTree, isLiveRun, listProcesses, orphansOf, type ProcessInfo } from "../util/orphans.ts";
 import { run as runProcess } from "../util/proc.ts";
-import { closeOut, mergeQueue, nextBaselineEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
+import { closeOut, DurableJournal, logRecovery, mergeQueue, nextBaselineEpoch, openSetupEpoch, pinBaseline, recordBaseline, repairLoop, type RunContext } from "./night.ts";
 import { realPorts, type Ports } from "./ports.ts";
 import { loadState, newRunId, saveState, type IssueRecord, type RunState } from "./state.ts";
 
 export const ORACLE_VERSION = "0.1.0";
+
+/** What a pinned baseline already has, for the note a resumed run leaves. */
+const SETUP_DONE = ["clone", "baseline-tests", "baseline-scan", "verify-baseline", "issues", "prioritise"];
 
 export interface Check {
   name: string;
@@ -130,12 +133,22 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
 
   let runDir: string;
   let state: RunState;
+  let orphans: ProcessInfo[] = [];
   if (options.resumeDir) {
     runDir = options.resumeDir;
     const loaded = loadState(join(runDir, "state.json"));
     if (!loaded) throw new Error(`No run state in ${runDir}`);
     if (loaded.status === "finished") throw new Error(`Run ${loaded.runId} already finished; its report is in ${runDir}`);
+    if (!options.ports) {
+      const processes = listProcesses();
+      const events = existsSync(join(runDir, "events.jsonl")) ? readEvents(join(runDir, "events.jsonl")) : [];
+      const writer = events.at(-1)?.pid;
+      if (writer && isLiveRun(writer, processes)) throw new ConfigError(`Run ${loaded.runId} is still going (process ${writer}). Stop it first, or follow it with: oracle watch`);
+      orphans = orphansOf(loaded.runId, processes);
+      for (const p of orphans) endProcessTree(p.pid);
+    }
     state = loaded;
+    state.baselines ??= [];
     state.resumes.push(now().toISOString());
     state.providers = reconcileProviderState(state.providers, config.tirion.providers);
   } else {
@@ -213,6 +226,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     configFingerprint: state.configFingerprint,
     config: toJson({ run: config.run, selection: config.selection, tests: config.tests, tirion: { ...config.tirion, providers: config.tirion.providers }, sonar: { ...config.sonar } })
   });
+  if (orphans.length > 0) ledger.append("run.orphans_ended", { count: orphans.length, pids: orphans.map((p) => p.pid) });
   print(`${resuming ? "resuming" : "starting"} run ${state.runId} in ${runDir} (until ${state.deadline})`);
 
   if (!options.skipPreflight && !resuming) {
@@ -257,19 +271,35 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
     ledger.append("run.stop_requested", { by: signal, note: "finishing the current step, then writing the report; interrupt again to exit at once" });
     print("stopping after the current step (interrupt again to exit immediately)");
   };
+  // The terminal window was closed: there is no time to finish a step, so leave a clean record.
+  const onHangup = () => {
+    ledger.append("run.killed", { signal: "SIGHUP", note: "the terminal was closed; `oracle resume` continues from the journal" });
+    process.exit(129);
+  };
   if (options.handleSignals !== false) {
+    process.on("SIGHUP", onHangup);
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
   }
 
-  const journal = new FileOmegaDurableTaskJournalStore(join(runDir, "journal.jsonl"));
+  const journal = new DurableJournal(join(runDir, "journal.jsonl"));
   try {
-    // A resumed run replays its newest pinned baseline from the journal; a new run pins baseline-1.
-    const epoch = state.baselines.at(-1)?.epoch ?? (await nextBaselineEpoch(journal));
-    const baseline = await pinBaseline(ctx, journal, epoch);
-    const first = state.baselines.length === 0;
+    // A new run pins baseline-1. A resumed run replays its newest pinned baseline from the journal;
+    // a setup that was cut short continues at the step that was running.
+    const pinned = state.baselines.at(-1)?.epoch;
+    const open = resuming ? await openSetupEpoch(journal, state) : undefined;
+    let baseline;
+    if (pinned) {
+      baseline = await pinBaseline(ctx, journal, pinned);
+      if (resuming) logRecovery(ctx, { epoch: pinned, done: SETUP_DONE, interrupted: [] });
+      if (open) delete state.lastSyncAt; // the newer commit's setup continues straight away
+    } else {
+      if (open) logRecovery(ctx, open);
+      baseline = await pinBaseline(ctx, journal, open?.epoch ?? (await nextBaselineEpoch(journal)), open?.interrupted);
+    }
     recordBaseline(ctx, baseline);
-    if (first) mergeQueue(ctx, baseline);
+    // Runs from before queueEpoch existed have a queue whenever it was built.
+    if (state.queueEpoch ? state.queueEpoch !== baseline.epoch : state.queue.length + state.deferred.length === 0) mergeQueue(ctx, baseline);
     print(`baseline ${baseline.commit.sha.slice(0, 12)}: ${baseline.issues.length} open issues, ${state.queue.length} queued, ${state.deferred.length} deferred`);
     await ports.github.ensureLabels(prRepoOf(config), config.github.labels).catch(() => undefined);
     await repairLoop(ctx, journal, baseline);
@@ -281,6 +311,7 @@ export async function startRun(options: StartOptions): Promise<{ runDir: string;
   } finally {
     clearInterval(stopWatch);
     if (options.handleSignals !== false) {
+      process.off("SIGHUP", onHangup);
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
     }

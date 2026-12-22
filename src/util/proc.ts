@@ -1,8 +1,9 @@
 // Runs external programs (git, gh, tirion, the scanner, the target's tests) without a shell,
 // so arguments never need quoting and behave the same on Windows, macOS and Linux.
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, type WriteStream } from "node:fs";
+import { endProcessTree } from "./orphans.ts";
 
 export interface RunOptions {
   cwd?: string;
@@ -41,7 +42,7 @@ let guarded = false;
  */
 function endChildren(): void {
   for (const child of running) {
-    if (process.platform === "win32" && child.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    if (process.platform === "win32" && child.pid) endProcessTree(child.pid);
     else child.kill("SIGTERM");
   }
   running.clear();
