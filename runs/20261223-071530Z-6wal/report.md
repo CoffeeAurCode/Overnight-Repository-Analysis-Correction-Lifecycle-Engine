@@ -27,22 +27,24 @@ The run stopped and went on from the same point. This time does not count as wor
 
 ## 1. Verified fixes
 
+A Verifier with no objection is a second opinion on the evidence, not proof that a fix is right.
+
 ### python:S4830: Enable server certificate validation on this SSL/TLS connection.
 
 - **Where:** `bolna/helpers/ssl_context.py:15` · [issue `AaKXAErefV6pZh3an91c`](https://sonarcloud.io/project/issues?id=CoffeeAurCode_bolna&open=AaKXAErefV6pZh3an91c)
 - **Pull request:** https://github.com/CoffeeAurCode/bolna/pull/55 (opened 2026-12-23T07:35:53Z, ready for review)
-- **Change:** `bolna/helpers/ssl_context.py`, +0 −2 · attempt 1 on claude-pro-sonnet (claude-sonnet-5-6)
+- **Change:** `bolna/helpers/ssl_context.py`, +0 −2 · attempt 1 on claude-pro-sonnet (Claude Sonnet 5.6)
 - **Evidence:** tests 3417 run, 0 newly failing · diff +0 −2 · SonarQube `a79c8e78` vs baseline `a297ebbf`: target 1→0, 0 new issues · Tirion success, 3 model requests, session `sess_e016b162ee0effd1`
-- **Agent team:** Planned by the agent team (Scout on groq:openai/gpt-oss-20b, Planner on groq:openai/gpt-oss-120b, Engineer on groq:openai/gpt-oss-20b): Replace the insecure SSL context configuration with secure defaults by setting hostname checking and certificate verification to required. The Verifier (on claude-code:claude-sonnet-5-5) saw nothing to object to. That is a second opinion on the evidence, not proof that the fix is right.
+- **Agent team:** Planned by the agent team (Scout on GPT-OSS 20B, Planner on GPT-OSS 120B, Engineer on GPT-OSS 20B): Replace the insecure SSL context configuration with secure defaults by setting hostname checking and certificate verification to required. The Verifier (Claude Sonnet 5.5) had no objection.
 - **Evidence folder:** `runs\20261223-071530Z-6wal\attempts\AaKXAErefV6pZh3an91c\a1`
 
 ### python:S7488: Replace this call to time.sleep() with an asynchronous sleep function.
 
 - **Where:** `bolna/input_handlers/dtmf.py:66` · [issue `AaKXAEtpfV6pZh3an91e`](https://sonarcloud.io/project/issues?id=CoffeeAurCode_bolna&open=AaKXAEtpfV6pZh3an91e)
 - **Pull request:** https://github.com/CoffeeAurCode/bolna/pull/56 (opened 2026-12-23T07:45:02Z, ready for review)
-- **Change:** `bolna/input_handlers/dtmf.py`, +1 −2 · attempt 1 on claude-pro-sonnet (claude-sonnet-5-6)
+- **Change:** `bolna/input_handlers/dtmf.py`, +1 −2 · attempt 1 on claude-pro-sonnet (Claude Sonnet 5.6)
 - **Evidence:** tests 3417 run, 0 newly failing · diff +1 −2 · SonarQube `4536f789` vs baseline `a297ebbf`: target 1→0, 0 new issues · Tirion success, 4 model requests, continued after 1 pause(s), session `sess_c8d4979955e444c3`
-- **Agent team:** Planned by the agent team (Scout on groq:openai/gpt-oss-20b, Planner on groq:openai/gpt-oss-120b, Engineer on groq:openai/gpt-oss-20b): Replace the blocking time.sleep call with a non‑blocking await asyncio.sleep while preserving cancellation handling. The Verifier (on claude-code:claude-sonnet-5-5) saw nothing to object to. That is a second opinion on the evidence, not proof that the fix is right.
+- **Agent team:** Planned by the agent team (Scout on GPT-OSS 20B, Planner on GPT-OSS 120B, Engineer on GPT-OSS 20B): Replace the blocking time.sleep call with a non‑blocking await asyncio.sleep while preserving cancellation handling. The Verifier (Claude Sonnet 5.5) had no objection.
 - **Evidence folder:** `runs\20261223-071530Z-6wal\attempts\AaKXAEtpfV6pZh3an91e\a1`
 
 ## 2. Failed or rejected repairs
@@ -264,4 +266,4 @@ _None._
 - **Writers:** 3 process(es); resumed at 2026-12-23T07:31:37.219Z, 2026-12-23T07:36:41.200Z
 - **Check it yourself:** `oracle verify-log <run folder>` recomputes every hash. Timestamps that O.R.A.C.L.E cannot forge are in SonarQube (analysis dates per analysis id above) and GitHub (PR creation times).
 
-<sub>Generated 2026-12-23T07:48:52.965Z by O.R.A.C.L.E. Verification is independent of the repair agent: tests, diff checks and SonarQube decide.</sub>
+<sub>Generated 2026-12-23T14:43:30.083Z by O.R.A.C.L.E. Verification is independent of the repair agent: tests, diff checks and SonarQube decide.</sub>
