@@ -9,7 +9,7 @@ import { renderMarkdown, type ReportInput } from "../src/report/morning.ts";
 import { renderHtml } from "../src/report/page.ts";
 import { renderPrBody } from "../src/report/pr.ts";
 import { teamNotes } from "../src/report/team.ts";
-import { modelName } from "../src/report/words.ts";
+import { modelName, sentence, unsaid } from "../src/report/words.ts";
 import type { IssueRecord, RunState, TeamReview } from "../src/run/state.ts";
 
 /** As the 6-hour run recorded it, cut off where the run cut it. */
@@ -21,6 +21,29 @@ const DOUBTS = ["The diff swallows the error.", "Cleanup is now skipped.", "No t
 const SCAN = "the SonarQube analysis of the change could not be completed: the scanner failed (exit 1): [ERROR] ScannerEngine: Error during SonarScanner Engine execution | [ERROR] Bootstrapper: An error occurred";
 
 const count = (text: string, part: string | RegExp) => text.split(part).length - 1;
+
+/** For hostile input of 100,000 characters, which quadratic code takes seconds on. */
+function quick<T>(fn: () => T): T {
+  const started = performance.now();
+  const result = fn();
+  const ms = performance.now() - started;
+  assert.ok(ms < 500, `took ${Math.round(ms)} ms`);
+  return result;
+}
+
+test("linear: the punctuation at the end of a reason", () => {
+  assert.equal(sentence("a; b;:, ;"), "a; b.");
+  const run = ";".repeat(100_000);
+  assert.equal(quick(() => sentence(`${run}a`)), `${run}a.`);
+});
+
+test("linear: why the Verifier gave no opinion", () => {
+  const shown = (rest: string) => unsaid([`${NO_OPINION}${rest}`], new Set())[0];
+  const none = "Every check passed, but the Verifier gave no opinion, so a person should look at the fix.";
+  assert.equal(shown(" (timed out (twice)), so a person should look at the fix"), "Every check passed, but the Verifier gave no opinion (time ran out), so a person should look at the fix.");
+  assert.equal(shown(" (), so a person should look at the fix"), none);
+  assert.equal(quick(() => shown("(".repeat(100_000))), none);
+});
 
 function issue(key: string, status: IssueRecord["status"], reasons: string[], review?: TeamReview, evidence?: unknown): IssueRecord {
   const verdict = status === "verified" ? "accept" : "escalate";

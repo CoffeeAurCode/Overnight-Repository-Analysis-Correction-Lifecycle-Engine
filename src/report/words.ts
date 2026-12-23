@@ -56,9 +56,16 @@ export const because = (reason: string | undefined, who: "planning" | "verifier"
 
 // ----------------------------------------------------------------------------------------- reasons
 
+/** `text` without the separators at its end. A loop, because the pattern `[;:, ]+$` takes quadratic time. */
+function trimTrailingSeparators(text: string): string {
+  let end = text.length;
+  while (end > 0 && ";:, ".includes(text[end - 1]!)) end--;
+  return text.slice(0, end);
+}
+
 /** One line that ends like a sentence, so that reasons can be put side by side. */
 export function sentence(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim().replace(/, \.\.\.$/, ", and more").replace(/[;:, ]+$/, "");
+  const flat = trimTrailingSeparators(text.replace(/\s+/g, " ").trim().replace(/, \.\.\.$/, ", and more"));
   return flat === "" || /(?:…|[.!?][)\]"'’”`]*)$/.test(flat) ? flat : `${flat}.`;
 }
 
@@ -69,8 +76,12 @@ const DOUBT = /^verifier doubts the repair: /;
 const SCOUT = /^the planning team's Scout judged that no safe automatic repair is realistic, so a person should look at this: /;
 const SCAN = /^the SonarQube analysis of the change could not be completed/;
 
+const WAITS = "), so a person should look at the fix";
+
 function noOpinion(reason: string): string {
-  const why = /\(([\s\S]*)\), so a person should look at the fix$/.exec(reason)?.[1];
+  // From the first "(" to the end. Plain string code, because the pattern for it takes quadratic time.
+  const open = reason.indexOf("(");
+  const why = open >= 0 && reason.endsWith(WAITS) ? reason.slice(open + 1, -WAITS.length) : undefined;
   return `Every check passed, but the Verifier gave no opinion${because(why, "verifier")}, so a person should look at the fix.`;
 }
 
