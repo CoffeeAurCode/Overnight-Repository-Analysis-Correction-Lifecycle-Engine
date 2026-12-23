@@ -100,10 +100,14 @@ const behaviour = (which: "old" | "new"): Schema => ({
 const SKIPPED_WORK =
   'Find every path on which the new code leaves the function (or loop) earlier than the old code did: a raise, a cancel, a return. For each, name the later statements in the same function that used to run on that path and now do not, and what stays open, running or half done because of it. Write "none" only after checking the rest of the function.';
 const REMAINING_RISK = "Whether the problem the rule describes is gone in every case, or only on some paths.";
+/** The question about the callers the wide input shows (see wide.ts). */
+const CALLERS =
+  'For each place shown that calls the changed function: does an error, a cancel or a different return value now reach it that did not before? If so, follow it there: which later statements of the caller are skipped, and what stays open, running or half done? Write "none shown" when no callers are shown.';
 
 /**
- * The reply form. For the verifier the descriptions come first (old code, new code, the work the new code
- * skips, the risk that remains), so the verdict follows from them.
+ * The reply form. For the verifier the descriptions come first (old code, new code, the callers, the work the
+ * new code skips, the risk that remains) and the verdict comes last, so it follows from them. The verdict is
+ * the one field that says what the verifier decided: `confirm` or `doubt`, and `handoff` when one is offered.
  * `targets` is undefined when no handoff is offered: the form then has no handoff field at all.
  */
 export function replySchema(agentId: string, targets: readonly string[] | undefined): Schema {
@@ -112,27 +116,34 @@ export function replySchema(agentId: string, targets: readonly string[] | undefi
     ? {
         oldCode: behaviour("old"),
         newCode: behaviour("new"),
+        callers: words(CALLERS),
         skippedWork: words(SKIPPED_WORK),
         remainingRisk: words(REMAINING_RISK),
-        ...(targets ? { decision: { type: "string", enum: ["answer", "handoff"], description: 'Use "answer" to give the verdict, "handoff" to hand off as the instructions say.' } } : {}),
-        verdict: { type: "string", enum: ["confirm", "doubt"], description: "Your verdict, which follows from the descriptions above." },
-        reasons: { type: "array", items: { type: "string" }, description: 'Concrete reasons; at least one for a "doubt".' }
+        reasons: { type: "array", items: { type: "string" }, description: 'Concrete reasons; at least one for a "doubt".' },
+        ...(targets ? { handoff: handoffField(targets, 'Only with the verdict "handoff"') } : {}),
+        verdict: {
+          type: "string",
+          enum: targets ? ["confirm", "doubt", "handoff"] : ["confirm", "doubt"],
+          description: `Your verdict, last, which follows from the descriptions above.${targets ? ' Use "handoff" to hand off as the instructions say.' : ""}`
+        }
       }
     : {
         ...(targets ? { decision: { type: "string", enum: ["answer", "handoff"], description: 'Use "answer" to give your answer, "handoff" to hand off.' } } : {}),
         answer: words("Your answer, exactly as your instructions say.")
       };
-  if (targets) {
-    properties.handoff = {
-      type: "object",
-      description: 'Only with decision "handoff": who takes over, and your message for them.',
-      properties: { agent: targets.length > 0 ? { type: "string", enum: [...targets] } : { type: "string" }, reason: words("Your message for the next agent.") },
-      required: ["agent", "reason"],
-      additionalProperties: false
-    };
-  }
-  const required = verdict ? ["oldCode", "newCode", "skippedWork", "remainingRisk", ...(targets ? ["decision"] : ["verdict", "reasons"])] : targets ? ["decision"] : ["answer"];
+  if (targets && !verdict) properties.handoff = handoffField(targets, 'Only with decision "handoff"');
+  const required = verdict ? ["oldCode", "newCode", "callers", "skippedWork", "remainingRisk", "reasons", "verdict"] : targets ? ["decision"] : ["answer"];
   return { type: "object", properties, required, additionalProperties: false };
+}
+
+function handoffField(targets: readonly string[], when: string): Schema {
+  return {
+    type: "object",
+    description: `${when}: who takes over, and your message for them.`,
+    properties: { agent: targets.length > 0 ? { type: "string", enum: [...targets] } : { type: "string" }, reason: words("Your message for the next agent.") },
+    required: ["agent", "reason"],
+    additionalProperties: false
+  };
 }
 
 /** The part of the system prompt that explains the reply form: `claude -p` has no omega_handoff tool. */
@@ -141,14 +152,16 @@ function guide(agentId: string, targets: readonly string[] | undefined): string 
   if (agentId === "verifier") {
     lines.push(
       "First describe, in a few words each, what the old code and the new code do in the normal case, on an error, and when the work is cancelled or stopped early. " +
+        "Then, for each place shown that calls a changed function, say in the callers field whether an error, a cancel or a different return value now reaches it, and what that caller then skips. " +
         "Then follow each early exit of the new code through the rest of the function and say which work is skipped that used to run. " +
         "A rule asking for an error to be passed on does not make skipped cleanup acceptable: if closing, releasing or stopping something is now skipped, doubt. " +
-        "Your verdict must follow from these descriptions."
+        "Your verdict must follow from these descriptions. Fill in the fields in the order the form lists them, with the verdict last."
     );
-  }
-  if (targets) {
+    if (targets) lines.push('The verdict is "confirm" or "doubt", or "handoff" to hand off: then the handoff field of the form is the omega_handoff tool the instructions mention (agent and reason).');
+  } else if (targets) {
     lines.push('Set decision to "answer" to answer as your instructions say, or to "handoff" to hand off: the handoff field of the form is the omega_handoff tool the instructions mention (agent and reason).');
-  } else {
+  }
+  if (!targets) {
     lines.push("Handing off is not possible this time: give your answer.");
   }
   return lines.join("\n");
@@ -237,7 +250,8 @@ const count = (value: unknown): number => (typeof value === "number" && Number.i
 
 /** The answer the form holds, as the content or tool call Omega expects. */
 function responseFrom(agentId: string, reply: Record<string, unknown>, targets: readonly string[] | undefined): Pick<ModelResponse, "content" | "toolCalls"> {
-  if (targets && reply.decision === "handoff") {
+  // The verifier's form has one field for it, the verdict; the other agents' form has a `decision`.
+  if (targets && (agentId === "verifier" ? reply.verdict === "handoff" : reply.decision === "handoff")) {
     const handoff = reply.handoff;
     if (!isObject(handoff) || typeof handoff.agent !== "string" || handoff.agent === "") throw new ClaudeError("claude chose a handoff without saying to whom");
     if (targets.length > 0 && !targets.includes(handoff.agent)) throw new ClaudeError(`claude chose a handoff to ${scrub(handoff.agent).slice(0, 60)}, which is not offered`);
@@ -248,9 +262,11 @@ function responseFrom(agentId: string, reply: Record<string, unknown>, targets: 
     if (typeof reply.answer !== "string") throw new ClaudeError("claude's answer has no answer text");
     return { content: reply.answer };
   }
-  if ((reply.verdict !== "confirm" && reply.verdict !== "doubt") || !Array.isArray(reply.reasons) || reply.reasons.some((r) => typeof r !== "string")) throw new ClaudeError("claude's answer has no usable verdict");
+  // A confirm needs no reasons: a missing or null list is an empty one. A doubt without one is left for parseReview to refuse.
+  const reasons = reply.reasons === undefined || reply.reasons === null ? [] : reply.reasons;
+  if ((reply.verdict !== "confirm" && reply.verdict !== "doubt") || !Array.isArray(reasons) || reasons.some((r) => typeof r !== "string")) throw new ClaudeError("claude's answer has no usable verdict");
   // The same JSON text the Groq verifier writes, which parseReview reads.
-  return { content: JSON.stringify({ verdict: reply.verdict, reasons: reply.reasons }) };
+  return { content: JSON.stringify({ verdict: reply.verdict, reasons }) };
 }
 
 // ------------------------------------------------------------------------------------- The provider

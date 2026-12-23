@@ -71,9 +71,17 @@ export async function checkAgentTeam(config: OracleConfig, env: NodeJS.ProcessEn
   const vendors = new Set(Object.values(config.agents.models).flat().map(vendorOf));
   const parts: { ok: boolean; detail: string }[] = [];
   if (vendors.has("groq")) parts.push(await checkGroq(env, fetchImpl, vendors.has(CLAUDE_VENDOR)));
-  if (vendors.has(CLAUDE_VENDOR)) parts.push(await checkClaude({ command: config.agents.claudeBinary, env, ...claude }));
+  let claudeOk = false;
+  if (vendors.has(CLAUDE_VENDOR)) {
+    const result = await checkClaude({ command: config.agents.claudeBinary, env, ...claude });
+    claudeOk = result.ok;
+    parts.push(result);
+  }
   if (parts.length === 0) return check(true, "no model chain names a vendor to check");
-  return check(parts.every((p) => p.ok), parts.map((p) => p.detail).join("; "));
+  // A Verifier that cannot be asked gives no opinion, and a fix that passed every check then waits for a person.
+  const verifierUsable = config.agents.models.verifier.some((model) => (vendorOf(model) === "groq" ? Boolean(env.GROQ_API_KEY) : vendorOf(model) === CLAUDE_VENDOR ? claudeOk : true));
+  const warning = verifierUsable ? "" : ". No model can be used for the Verifier, so every fix that passes its checks will wait for a person (set agents.enabled to false to accept on the checks alone)";
+  return check(parts.every((p) => p.ok) && verifierUsable, `${parts.map((p) => p.detail).join("; ")}${warning}`);
 }
 
 /** Preflight: everything a run needs, checked before any work or model quota is spent. */

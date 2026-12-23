@@ -9,6 +9,7 @@ import type { LedgerVerification } from "../evidence/ledger.ts";
 import type { RunMetrics } from "../observe/metrics.ts";
 import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
+import { reviewAttempt, underReview } from "./review.ts";
 import { attemptTeamNotes } from "./team.ts";
 
 export interface ReportInput {
@@ -25,7 +26,10 @@ export const minutes = (ms: number) => `${(ms / 60_000).toFixed(1)} min`;
 interface Model {
   verified: IssueRecord[];
   failed: IssueRecord[];
+  /** Needs a person, for a reason other than a missing second opinion. */
   escalated: IssueRecord[];
+  /** Passed every check, but the Verifier gave no opinion (see review.ts): status `escalated`, shown apart. */
+  underReview: IssueRecord[];
   notReached: IssueRecord[];
 }
 
@@ -34,10 +38,14 @@ export function model(state: RunState): Model {
   return {
     verified: items.filter((i) => i.status === "verified"),
     failed: items.filter((i) => i.status === "rejected"),
-    escalated: items.filter((i) => i.status === "escalated"),
+    escalated: items.filter((i) => i.status === "escalated" && !underReview(i)),
+    underReview: items.filter(underReview),
     notReached: items.filter((i) => i.status === "not_reached" || i.status === "queued" || i.status === "in_progress")
   };
 }
+
+/** Where an attempt's patch is, relative to the report (the run folder). */
+export const patchLink = (item: IssueRecord, a: AttemptRecord): string => `attempts/${item.issueKey}/a${a.n}/repair.patch`;
 
 export const lastAttempt = (item: IssueRecord): AttemptRecord | undefined => [...item.attempts].reverse().find((a) => a.decision) ?? item.attempts.at(-1);
 export const openPr = (item: IssueRecord) => [...item.attempts].reverse().find((a) => a.pr && a.pr.finalState !== "closed")?.pr;
@@ -83,6 +91,7 @@ export function renderMarkdown(input: ReportInput): string {
   L.push(`| ✅ Verified fixes (PR open, all checks passed) | **${m.verified.length}** |`);
   L.push(`| ❌ Failed or rejected repairs | **${m.failed.length}** |`);
   L.push(`| ⚠️ Needs human review | **${m.escalated.length}** |`);
+  if (m.underReview.length > 0) L.push(`| 🔎 Fix under review (every check passed, no second opinion) | **${m.underReview.length}** |`);
   L.push(`| ⏳ Not reached | **${m.notReached.length}** |`);
   const waiting = state.deferred.filter((d) => d.pullRequests?.length);
   const outOfBounds = state.deferred.filter((d) => !d.pullRequests?.length);
@@ -140,6 +149,18 @@ export function renderMarkdown(input: ReportInput): string {
     for (const a of item.attempts) L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)} · ${evidenceLine(a)} · patch \`${a.evidenceDir}/repair.patch\``);
     for (const a of item.attempts) if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team, attempt ${a.n}:** ${attemptTeamNotes(a).join(" ")}`);
     L.push("");
+  }
+  if (m.underReview.length > 0) {
+    L.push("### Fix under review", "", "Every check passed (the tests and SonarQube), but the Verifier gave no opinion, so no pull request was opened. The change is in the attempt's patch; read it and decide.", "");
+    for (const item of m.underReview) {
+      const a = reviewAttempt(item)!;
+      L.push(`#### ${item.rule}: ${item.message}`, "");
+      L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})`);
+      L.push(`- **Why it waits:** ${item.finalReasons.join("; ")}`);
+      L.push(`- **The change:** [\`repair.patch\`](<${patchLink(item, a)}>) (\`${a.evidenceDir}/repair.patch\`) · attempt ${a.n} · ${evidenceLine(a)}`);
+      if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team:** ${attemptTeamNotes(a).join(" ")}`);
+      L.push("");
+    }
   }
   L.push("", "### Not reached", "");
   if (m.notReached.length === 0) L.push("_None._", "");

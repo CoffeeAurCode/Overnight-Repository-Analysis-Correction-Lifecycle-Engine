@@ -7,14 +7,17 @@
 import type { DiffEvidence, SonarEvidence, TestEvidence } from "../pipeline/decide.ts";
 import type { PreviousAttempt, RepairTask } from "../pipeline/plan.ts";
 import type { WorkOrder } from "./answers.ts";
-import type { FileCode } from "./wide.ts";
+import type { FileCode, Reach } from "./wide.ts";
 
 export const MAX_INPUT_CHARS = 8000;
 /** What a verifier on Claude may read (Claude has no 8000-token-a-minute limit): the whole diff, and the repaired code around it. */
 export const WIDE_DIFF_CHARS = 20_000;
 export const WIDE_CODE_CHARS = 40_000;
+/** The import lines and the places that use a changed function, as the wide input shows them. */
+export const WIDE_IMPORTS_CHARS = 2_000;
+export const WIDE_CALLERS_CHARS = 20_000;
 /** A last guard on the wide input: the sections below add up to less than this. */
-export const MAX_WIDE_INPUT_CHARS = 90_000;
+export const MAX_WIDE_INPUT_CHARS = 120_000;
 
 // ---------------------------------------------------------------------------------- Instructions
 
@@ -99,6 +102,13 @@ export interface ReviewInput extends RepairFinding {
    * for Claude shows it; the Groq input never does, because it has to stay small.
    */
   after?: FileCode[];
+  /** The import lines not shown above and the places that use the changed functions, read the same way. Only the wide input shows them. */
+  reach?: Reach;
+  /**
+   * False when the verifier may not hand off to the planner although a retry is left: every check passed,
+   * so there is no failed repair to plan another try for. Default true. Combined with `TeamOptions.allowHandoff`.
+   */
+  allowHandoff?: boolean;
 }
 
 interface Cut {
@@ -230,6 +240,79 @@ function afterBlock(files: readonly FileCode[] | undefined): string[] {
   return ["Code after the repair, about 150 lines around each changed place (> marks changed lines):", data("code-after-repair", text.join("\n"), WIDE_CODE_CHARS)];
 }
 
+const codeRow = (row: { line: number; text: string; changed?: boolean }): string => `${row.changed ? ">" : " "} ${String(row.line).padStart(5)} | ${row.text.length > 300 ? `${row.text.slice(0, 300)} …` : row.text}`;
+
+/** The import lines of the changed files that the code above does not show, within `WIDE_IMPORTS_CHARS`. */
+function importsBlock(reach: Reach | undefined): string[] {
+  if (!reach || reach.imports.length === 0) return [];
+  const text: string[] = [];
+  let size = 0;
+  let left = 0;
+  for (const { file, rows } of reach.imports) {
+    const header = `=== ${file} (import lines not shown above) ===`;
+    let shown = 0;
+    for (const row of rows) {
+      const formatted = codeRow(row);
+      if (size + (shown === 0 ? header.length + 1 : 0) + formatted.length + 1 > WIDE_IMPORTS_CHARS) {
+        left += rows.length - shown;
+        break;
+      }
+      if (shown === 0) {
+        text.push(header);
+        size += header.length + 1;
+      }
+      text.push(formatted);
+      size += formatted.length + 1;
+      shown += 1;
+    }
+  }
+  if (left > 0) text.push(`(cut: ${left} import line(s) left out)`);
+  return ["Import lines of the changed files that the code above does not show:", data("imports", text.join("\n"), WIDE_IMPORTS_CHARS + 300)];
+}
+
+/** The places that use the changed functions, within `WIDE_CALLERS_CHARS`; says when they could not be searched. */
+function callersBlock(reach: Reach | undefined): string[] {
+  if (!reach) return [];
+  if (reach.searchFailed) return [`Callers: the callers could not be searched (${line(reach.searchFailed, 120)}), so none are shown.`];
+  if (reach.callers.length === 0) return [reach.noFunction ? "Callers: no changed line is inside a named function, so no callers are shown." : "Callers: none are shown."];
+  const text: string[] = [];
+  let size = 0;
+  let leftNames = 0;
+  let leftPlaces = 0;
+  let full = false;
+  for (const entry of reach.callers) {
+    const used = entry.uses === 0 ? "no other place in the tracked files uses it" : entry.many ? `used in ${entry.uses} places: too many to show, only those in the changed files are listed` : `used in ${entry.uses} place(s)`;
+    const header = `=== ${entry.name} (changed in ${entry.files.join(", ")}; ${used}) ===`;
+    if (full || size + header.length + 1 > WIDE_CALLERS_CHARS) {
+      full = true;
+      leftNames += 1;
+      leftPlaces += entry.sites.length;
+      continue;
+    }
+    text.push(header);
+    size += header.length + 1;
+    let shown = 0;
+    for (const site of entry.sites) {
+      const rows = site.rows.map(codeRow);
+      const title = `--- ${site.file}:${site.line}${site.inside ? `, inside ${site.inside}` : ""} ---`;
+      const cost = title.length + 1 + rows.reduce((total, r) => total + r.length + 1, 0);
+      if (full || size + cost > WIDE_CALLERS_CHARS) {
+        full = true;
+        leftPlaces += 1;
+        continue;
+      }
+      text.push(title, ...rows);
+      size += cost;
+      shown += 1;
+    }
+    if (entry.omitted > 0 && !entry.many) text.push(`(${entry.omitted} more place(s) left out: at most 12 are shown per name)`);
+    else if (entry.omitted > 0) text.push(`(${entry.omitted} place(s) in other files left out)`);
+    if (shown === 0 && entry.sites.length > 0) text.push("(cut: the places did not fit)");
+  }
+  if (leftNames > 0 || leftPlaces > 0) text.push(`(cut: ${leftPlaces} place(s) and ${leftNames} name(s) left out; the callers were longer than ${WIDE_CALLERS_CHARS} characters)`);
+  return ["Callers: where the functions the diff changed are used (> marks the use; places already shown above are left out):", data("callers", text.join("\n"), WIDE_CALLERS_CHARS + 500)];
+}
+
 export interface ReviewRenderOptions {
   /** The input for Claude: the whole diff and the code after the repair. Default: the small input for Groq. */
   wide?: boolean;
@@ -246,7 +329,7 @@ export function renderReviewInput(input: ReviewInput, options: ReviewRenderOptio
   if (options.wide) {
     lines.push(...findingBlock(input, { rule: 1500, code: 0 }));
     lines.push("## Work order given to the coding agent", "", data("work-order", JSON.stringify(input.order, null, 1), 3000), "");
-    lines.push("## Evidence", "", ...diffBlock(input, WIDE_DIFF_CHARS), "", ...afterBlock(input.after), "", ...testsBlock(input.tests), "", ...sonarBlock(input.sonar), "");
+    lines.push("## Evidence", "", ...diffBlock(input, WIDE_DIFF_CHARS), "", ...afterBlock(input.after), "", ...importsBlock(input.reach), ...(input.reach?.imports.length ? [""] : []), ...callersBlock(input.reach), ...(input.reach ? [""] : []), ...testsBlock(input.tests), "", ...sonarBlock(input.sonar), "");
     const text = lines.join("\n");
     return text.length <= MAX_WIDE_INPUT_CHARS ? text : `${text.slice(0, MAX_WIDE_INPUT_CHARS)}\n(cut: the input was longer than ${MAX_WIDE_INPUT_CHARS} characters; the end was left out)`;
   }

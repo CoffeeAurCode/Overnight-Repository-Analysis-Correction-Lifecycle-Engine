@@ -7,6 +7,7 @@
 
 import { createProviderFromModel, type ModelProvider, type ModelRequest, type ModelResponse } from "@future-agi/omega-core";
 
+import { hideOrgIds } from "../util/hide.ts";
 import type { AgentRole } from "./names.ts";
 
 export type { AgentRole } from "./names.ts";
@@ -44,12 +45,12 @@ export interface ModelCallRecord {
 const MINUTE_MS = 60_000;
 
 /** Secrets must never reach the log, so provider errors are cut down and scrubbed before they are kept. */
-export function scrub(text: string): string {
-  let out = text;
+export function scrub(text: string, max = 300): string {
+  let out = hideOrgIds(text);
   for (const [name, value] of Object.entries(process.env)) {
     if (value && value.length >= 8 && /(_TOKEN|_API_KEY|_SECRET|_PASSWORD)$/i.test(name)) out = out.split(value).join("[redacted]");
   }
-  return out.replace(/\b(gsk|sk|ghp|github_pat)_[A-Za-z0-9_-]{8,}/g, "[redacted]").slice(0, 300);
+  return out.replace(/\b(gsk|sk|ghp|github_pat)_[A-Za-z0-9_-]{8,}/g, "[redacted]").slice(0, max);
 }
 
 const errorText = (error: unknown): string => scrub(error instanceof Error ? `${error.name}: ${error.message}` : String(error));

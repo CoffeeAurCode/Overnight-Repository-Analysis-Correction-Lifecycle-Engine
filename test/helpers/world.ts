@@ -232,7 +232,8 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
         claim: { summary: `I fixed ${issue}.`, fixed: behaviour !== "nochange" }
       };
     },
-    // By default the team is unavailable, so every run behaves as it did without one; tests that want a team replace this.
+    // By default there is no planning (unavailable) and the verifier has no objection, so a run is decided by the fixed policy alone
+    // (an unavailable verifier would send every passing fix to a person); tests that want a team replace this.
     team: {
       prepare: async (finding) => {
         calls.team.prepare.push(finding.task.issueKey);
@@ -240,7 +241,7 @@ export function makeWorld(script: Record<string, Behaviour[]>, startAt = "2026-1
       },
       review: async (input) => {
         calls.team.review.push(input.task.issueKey);
-        return teamUnavailable("no agent team in this world");
+        return { kind: "confirm", reasons: [], trace: teamUnavailable("").trace };
       }
     },
     github: {

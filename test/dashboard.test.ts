@@ -640,3 +640,20 @@ test("a pause and a comeback tell where the work was, with times", () => {
   assert.match(text(feed), /I’m back\. Picking up where I left off[\s\S]*25m 0s[\s\S]*Fix 1 of 2, continued: app\/A\.py:7[\s\S]*Before the break: read 2 files, made 1 edit, changed A\.py[\s\S]*Tirion is carrying on with the same fix/);
   assert.equal(feed.scene().head, "Back to fixing A.py");
 });
+
+test("a fix under review gets its own plain line, and the counts stay what they were", () => {
+  const { feed, ev } = setup();
+  ev("run.started", { deadline: "2026-12-21T04:00:00.000Z" });
+  ev("queue.ranked", { queued: [{ key: "A" }, { key: "B" }], deferred: 0 });
+  ev("attempt.started", { issue: "A", attempt: 1 });
+  ev("attempt.finished", { issue: "A", attempt: 1, verdict: "escalate", reasons: ["every check passed, but the Verifier gave no opinion (429), so a person should look at the fix"], underReview: true });
+  const screen = text(feed);
+  assert.match(screen, /Fix under review: it passed every check, but no second opinion was possible/);
+  assert.doesNotMatch(screen, /Needs you: I can’t tell if this is right/);
+  assert.equal(feed.statuses.get("A"), "escalated", "the status is the one a person-needed fix has");
+  assert.deepEqual(feed.tally, { verified: 0, rejected: 0, escalated: 1, left: 1, total: 2 });
+  // Another escalation, from an old log or for another reason, reads as it always did.
+  ev("attempt.started", { issue: "B", attempt: 1 });
+  ev("attempt.finished", { issue: "B", attempt: 1, verdict: "escalate", reasons: ["verifier doubts the repair: x"] });
+  assert.match(text(feed), /Needs you: I can’t tell if this is right/);
+});

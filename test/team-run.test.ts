@@ -12,6 +12,7 @@ import type { OracleConfig } from "../src/config.ts";
 import { verifyLedger } from "../src/evidence/ledger.ts";
 import { checkAgentTeam, startRun } from "../src/run/driver.ts";
 import { realPorts, type Ports } from "../src/run/ports.ts";
+import type { RecordedDecision } from "../src/run/state.ts";
 import type { SonarClient } from "../src/sonar/client.ts";
 import { createRepo, makeWorld, worldConfig, type Behaviour } from "./helpers/world.ts";
 import { FORWARD_HANDOFFS, ORDER, OTHER_ORDER, traceOf } from "./helpers/team.ts";
@@ -163,12 +164,37 @@ test("no diff, no request to the reviewer", { timeout: 120_000 }, async () => {
   assert.ok(log.some((e) => e.type === "attempt.step" && e.data.step === "review" && String(e.data.skipped).includes("no change")));
 });
 
-test("unavailable: the same outcome as a run without the team, and the reason is logged", { timeout: 180_000 }, async () => {
+test("unavailable: a fix that passed every check waits for a person, a switched-off team accepts by the policy alone, and the reason is logged", { timeout: 180_000 }, async () => {
   const withTeam = await night({ maxRepairs: 3, script: { "ISSUE-B": ["break", "fix"] } });
   const without = await night({ maxRepairs: 3, script: { "ISSUE-B": ["break", "fix"] }, agentsEnabled: false });
   const outcome = (r: typeof withTeam) => Object.values(r.state.issues).map((i) => [i.issueKey, i.status, i.attempts.map((x) => [x.decision?.verdict, x.counted])]);
-  assert.deepEqual(outcome(withTeam), outcome(without));
-  assert.equal(withTeam.world.calls.prs.length, without.world.calls.prs.length);
+  const waiting = outcome(without).map(([key, status, attempts]) => [key, status === "verified" ? "escalated" : status, (attempts as unknown[][]).map(([verdict, counted]) => [verdict === "accept" ? "escalate" : verdict, counted])]);
+  assert.deepEqual(outcome(withTeam), waiting, "the same run, except that what the policy accepted now waits");
+  assert.ok(without.world.calls.prs.length > 0);
+  assert.equal(withTeam.world.calls.prs.length, 0, "no pull request without a second opinion");
+  assert.equal(withTeam.world.calls.pushes.length, 0);
+  for (const item of Object.values(withTeam.state.issues)) {
+    const last = item.attempts.at(-1)!.decision!;
+    assert.equal(last.policy?.verdict, "accept");
+    assert.equal(last.review?.kind, "unavailable");
+    assert.match(item.finalReasons.join(" "), /every check passed, but the Verifier gave no opinion \(scripted: unavailable\)/);
+  }
+  const { underReview } = await import("../src/report/review.ts");
+  assert.ok(Object.values(withTeam.state.issues).every(underReview));
+  assert.equal(Object.values(without.state.issues).some(underReview), false);
+  const finished = withTeam.log.filter((e) => e.type === "attempt.finished" && e.data.verdict === "escalate");
+  assert.ok(finished.length > 0 && finished.every((e) => e.data.underReview === true), "the log says so, for the dashboard");
+  assert.equal(without.log.some((e) => e.data.underReview === true), false);
+  // The report keeps these apart from "Needs human review" and links the patch.
+  const md = readFileSync(join(withTeam.runDir, "report.md"), "utf8");
+  assert.match(md, /### Fix under review[\s\S]*no pull request was opened[\s\S]*\[`repair\.patch`\]\(<attempts\/ISSUE-A\/a1\/repair\.patch>\)/);
+  assert.match(md, /### Needs human review\s+_None\._/);
+  assert.match(md, /Fix under review \(every check passed, no second opinion\) \| \*\*3\*\*/);
+  const html = readFileSync(join(withTeam.runDir, "report.html"), "utf8");
+  assert.match(html, /<h2>Fix under review<\/h2>[\s\S]*href="attempts\/ISSUE-A\/a1\/repair\.patch"/);
+  assert.match(html, /<h2>Needs you<\/h2><p class="lead">Nothing got stuck/);
+  assert.equal(readFileSync(join(without.runDir, "report.md"), "utf8").includes("Fix under review"), false, "left out when empty");
+  assert.equal(readFileSync(join(without.runDir, "report.html"), "utf8").includes("Fix under review"), false);
   const prompt = (r: typeof withTeam) => readFileSync(join(r.state.issues["ISSUE-A"]!.attempts[0]!.evidenceDir, "task.md"), "utf8");
   assert.equal(prompt(withTeam), prompt(without), "Tirion gets the fixed plan, word for word");
   assert.ok(!prompt(withTeam).includes("planning team"));
@@ -390,4 +416,22 @@ test("preflight check 'agent team' is never fatal, never shows the key, and list
 
   const off = await checkAgentTeam({ ...config, agents: { ...config.agents, enabled: false } }, { GROQ_API_KEY: key }, fakeFetch(500));
   assert.equal(off.ok, true);
+});
+
+test("the verifier is offered a handoff only after a failed check: a retry that is left is not enough", { timeout: 120_000 }, async () => {
+  const night3 = await night({ maxRepairs: 2, script: { "ISSUE-A": ["break", "fix"] }, prepare: () => workOrder(), review: () => confirm() });
+  const reviewed = night3.reviewed.filter((r) => r.task.issueKey === "ISSUE-A");
+  assert.equal(reviewed.length, 2);
+  assert.equal(reviewed[0]!.allowHandoff, undefined, "attempt 1 failed a check and a retry is left: the handoff stays as it was");
+  assert.equal(reviewed[1]!.allowHandoff, false, "every check passed: confirm or doubt only");
+});
+
+test("an old run (a decision with no policy, a verified fix) still renders, and nothing in it is under review", async () => {
+  const { underReview, isUnderReview } = await import("../src/report/review.ts");
+  const dec = (over: Partial<RecordedDecision> & { verdict: RecordedDecision["verdict"] }): RecordedDecision => ({ failed: [], unchecked: [], reasons: ["x"], ...over });
+  assert.equal(isUnderReview(dec({ verdict: "escalate" })), false);
+  assert.equal(isUnderReview(dec({ verdict: "escalate", policy: dec({ verdict: "accept" }), review: { kind: "doubt", reasons: ["y"] } })), false);
+  assert.equal(isUnderReview(dec({ verdict: "accept", policy: dec({ verdict: "accept" }), review: { kind: "unavailable", reason: "z" } })), false, "an old accept stays accepted");
+  assert.equal(isUnderReview(dec({ verdict: "escalate", policy: dec({ verdict: "accept" }), review: { kind: "unavailable", reason: "z" } })), true);
+  assert.equal(underReview({ status: "verified", attempts: [] } as never), false);
 });

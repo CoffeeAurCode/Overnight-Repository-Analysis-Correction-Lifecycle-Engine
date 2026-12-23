@@ -55,6 +55,25 @@ function stringList(value: unknown, field: string, errors: string[], { required,
     .slice(0, max);
 }
 
+/**
+ * The engineer's `files`, leniently: one string, or a list whose items are strings or `{path}` / `{file}`
+ * objects (one level). Anything else is an error, as it always was.
+ */
+function fileList(value: unknown, errors: string[]): string[] {
+  const items = Array.isArray(value) ? value : [value];
+  const names: string[] = [];
+  for (const item of items) {
+    const name = typeof item === "string" ? item : isObject(item) ? (typeof item.path === "string" ? item.path : item.file) : undefined;
+    if (typeof name !== "string") {
+      errors.push('"files" must be an array of strings');
+      return [];
+    }
+    const text = clip(name.trim(), MAX_LIST_ITEM);
+    if (text !== "") names.push(text);
+  }
+  return names.slice(0, 50);
+}
+
 /** Paths as the plan writes them: no `./`, no backslashes, no quotes or backticks around them. */
 export function normalisePath(path: string): string {
   return path
@@ -77,8 +96,9 @@ export function parseWorkOrder(content: string, allowed: readonly string[]): Par
   const steps = stringList(json.steps, "steps", errors, { required: true, max: MAX_STEPS });
   if (steps.length === 0 && !errors.some((e) => e.startsWith('"steps"'))) errors.push('"steps" must list at least one step');
   const watchOutFor = stringList(json.watchOutFor, "watchOutFor", errors, { required: false, max: MAX_STEPS });
-  const listed = stringList(json.files, "files", errors, { required: true, max: 50 });
   const allowedSet = new Set(allowed.map(normalisePath));
+  // No `files` at all means "the allowed files": the diff check enforces the scope anyway.
+  const listed = json.files === undefined || json.files === null ? [...allowedSet] : fileList(json.files, errors);
   const files: string[] = [];
   const dropped: string[] = [];
   for (const file of listed) {
@@ -110,7 +130,8 @@ export function parseReview(content: string): Parsed<Review> {
   if (!isObject(json)) return { ok: false, error: "the answer is not a JSON object" };
   if (json.verdict !== "confirm" && json.verdict !== "doubt") return { ok: false, error: '"verdict" must be "confirm" or "doubt"' };
   const errors: string[] = [];
-  const reasons = stringList(json.reasons, "reasons", errors, { required: true, max: MAX_STEPS });
+  // A confirm needs no reasons, so a missing or null list is an empty one; a doubt still needs one below.
+  const reasons = stringList(json.reasons === null ? undefined : json.reasons, "reasons", errors, { required: false, max: MAX_STEPS });
   if (errors.length === 0 && json.verdict === "doubt" && reasons.length === 0) errors.push('a "doubt" needs at least one reason');
   if (errors.length > 0) return { ok: false, error: errors.join("; ") };
   return { ok: true, value: { verdict: json.verdict, reasons } };

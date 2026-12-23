@@ -55,7 +55,7 @@ export interface TeamOptions {
   timeoutMs?: number;
   /** The `claude` program for `claude-code:` models: its command, environment and per-request limit (default 180 s). Ignored with `providerFor`. */
   claude?: Omit<ClaudeOptions, "timeoutMs" | "signal"> & { timeoutMs?: number };
-  /** False when the verifier may not hand off to the planner, because the planner or engineer could not answer. Default true. */
+  /** False when the verifier may not hand off to the planner: the planner or engineer could not answer, or nothing failed (see `ReviewInput.allowHandoff`). Default true. */
   allowHandoff?: boolean;
   /** Models resting after a 429. Share one map between calls so a resting model is not asked again at once. */
   cooldowns?: Cooldowns;
@@ -314,7 +314,11 @@ async function converse<T>(
       ({ final, messages } = await step(final.agent as AgentRole, note, history));
       interpreted = conversation.interpret(final);
     }
-    if (!interpreted.ok) return finish({ ok: false, reason: `no valid answer after one repair try: ${interpreted.error}` });
+    if (!interpreted.ok) {
+      // The start of the answer, so the next failure can be understood from the log alone.
+      const began = scrub(final.content.replace(/\s+/g, " ").trim(), 100_000).slice(0, 160);
+      return finish({ ok: false, reason: `no valid answer after one repair try: ${interpreted.error}${began === "" ? "" : `; the answer began: ${began}`}` });
+    }
     return finish({ ok: true, value: interpreted.value });
   } catch (error) {
     const timedOut = controller.signal.aborted;
@@ -374,7 +378,7 @@ export async function reviewRepair(input: ReviewInput, options: TeamOptions = {}
   let dropped: string[] = [];
   try {
     // A hand-off needs a retry left, and a planner and engineer that can answer (see `allowHandoff`).
-    const retryLeft = input.attemptsUsed < input.maxAttempts && options.allowHandoff !== false;
+    const retryLeft = input.attemptsUsed < input.maxAttempts && options.allowHandoff !== false && input.allowHandoff !== false;
     const claudeVerifies = ({ ...DEFAULT_MODELS, ...options.models } as Record<AgentRole, string[]>).verifier.some((model) => vendorOf(model) === CLAUDE_VENDOR);
     const outcome = await converse<Reviewed>(options, {
       entry: "verifier",

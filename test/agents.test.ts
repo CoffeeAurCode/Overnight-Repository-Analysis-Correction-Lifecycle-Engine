@@ -462,11 +462,84 @@ test("finalVerdict: policy accept + doubt becomes escalate with the verifier's r
   assert.ok(finalVerdict(policyOf("accept"), reviews[2]!).reasons.length > 0);
 });
 
-test("finalVerdict: confirm and unavailable leave the policy verdict unchanged", () => {
+test("finalVerdict: confirm leaves the policy verdict unchanged, and so does unavailable unless the policy accepted", () => {
   for (const verdict of VERDICTS) {
     assert.deepEqual(finalVerdict(policyOf(verdict), reviews[0]!), policyOf(verdict));
-    assert.deepEqual(finalVerdict(policyOf(verdict), reviews[4]!), policyOf(verdict));
+    if (verdict !== "accept") assert.deepEqual(finalVerdict(policyOf(verdict), reviews[4]!), policyOf(verdict));
   }
+});
+
+test("finalVerdict: every check passed but the Verifier gave no opinion means a person looks, and says why", () => {
+  const out = finalVerdict(policyOf("accept"), reviews[4]!);
+  assert.equal(out.verdict, "escalate");
+  assert.match(out.reasons.join(" "), /every check passed, but the Verifier gave no opinion \(429 everywhere\), so a person should look/);
+  assert.match(finalVerdict(policyOf("accept"), { kind: "unavailable" }).reasons.join(" "), /^every check passed, but the Verifier gave no opinion, so a person/);
+});
+
+test("a confirm without reasons is a confirm; a doubt without a usable reason is not", async () => {
+  for (const body of ['{"verdict":"confirm"}', '{"verdict":"confirm","reasons":null}']) {
+    const result = await reviewRepair(review(), scripted(() => answer(body)).options);
+    assert.equal(result.kind, "confirm", body);
+    if (result.kind === "confirm") assert.deepEqual(result.reasons, []);
+  }
+  for (const body of ['{"verdict":"doubt"}', '{"verdict":"doubt","reasons":null}', '{"verdict":"doubt","reasons":[""]}', '{"verdict":"confirm","reasons":"fine"}']) {
+    assert.equal((await reviewRepair(review(), scripted(() => answer(body)).options)).kind, "unavailable", body);
+  }
+});
+
+test("an input that says every check passed offers the verifier no handoff, although a retry is left", async () => {
+  const passed = scripted(() => answer('{"verdict":"confirm","reasons":[]}'));
+  await reviewRepair(review({ allowHandoff: false }), passed.options);
+  assert.doesNotMatch(JSON.stringify(passed.calls[0]!.request.tools), /omega_handoff/);
+  assert.match(JSON.stringify(passed.calls[0]!.request.messages), /handoff is not possible this time/);
+  const failed = scripted(() => answer('{"verdict":"confirm","reasons":[]}'));
+  await reviewRepair(review({ allowHandoff: true }), failed.options);
+  assert.match(JSON.stringify(failed.calls[0]!.request.tools), /omega_handoff/, "after a failed check the handoff stays");
+});
+
+test("the work order's files may be a string, objects with path or file, or missing; the scope is still enforced", async () => {
+  const run = async (files: unknown, extra: Record<string, unknown> = {}) => {
+    const body = { ...ORDER, ...extra, ...(files === undefined ? {} : { files }) };
+    if (files === undefined) delete (body as { files?: unknown }).files;
+    const { options } = scripted(({ agent }) => (agent === "scout" ? handoff("planner", "ok") : agent === "planner" ? handoff("engineer", "plan") : answer(JSON.stringify(body))));
+    return prepareRepair(finding(), options);
+  };
+  const filesOf = (r: Awaited<ReturnType<typeof run>>) => (r.kind === "work_order" ? r.order.files : r.kind);
+  assert.deepEqual(filesOf(await run("app/service.py")), ["app/service.py"]);
+  assert.deepEqual(filesOf(await run([{ path: "app/service.py" }, { file: "./app/service.py" }, "app/secret.py"])), ["app/service.py"]);
+  assert.deepEqual(filesOf(await run(undefined)), ["app/service.py"], "missing means the allowed files");
+  assert.deepEqual(filesOf(await run(null)), ["app/service.py"], "null too");
+  const outside = await run([{ path: "app/other.py" }]);
+  assert.equal(outside.kind, "unavailable", "a list that only names outside files is still invalid");
+  const odd = await run([{ path: { deep: 1 } }, 3]);
+  assert.equal(odd.kind, "unavailable");
+  if (odd.kind === "unavailable") assert.match(odd.reason, /"files" must be an array of strings/);
+});
+
+test("an invalid answer after the repair try is quoted in the reason, scrubbed, on one line, 160 characters at most", async () => {
+  const text = `I think\nyou should ${"fix ".repeat(100)} org_01abcdefghijklmnop`;
+  const { options } = scripted(({ agent }) => (agent === "scout" ? handoff("planner", "ok") : agent === "planner" ? handoff("engineer", "plan") : answer(text)));
+  const result = await prepareRepair(finding(), options);
+  assert.equal(result.kind, "unavailable");
+  if (result.kind !== "unavailable") return;
+  const quoted = result.reason.slice(result.reason.indexOf("the answer began: ") + "the answer began: ".length);
+  assert.equal(quoted.length, 160);
+  assert.ok(quoted.startsWith("I think you should fix fix"));
+  assert.equal(result.reason.includes("\n"), false);
+  const secret = scripted(({ agent }) => (agent === "scout" ? handoff("planner", "ok") : agent === "planner" ? handoff("engineer", "plan") : answer("gsk_abcdefghijklmnop1234 is my key")));
+  const hidden = await prepareRepair(finding(), secret.options);
+  if (hidden.kind === "unavailable") assert.equal(hidden.reason.includes("gsk_abcdefghijklmnop1234"), false);
+});
+
+test("scrub and the evidence log hide Groq's organisation id", async () => {
+  const { scrub } = await import("../src/agents/models.ts");
+  const { Redactor } = await import("../src/evidence/ledger.ts");
+  const message = "Rate limit reached for model in organization org_01k2abcDEF3ghijk on tokens per minute";
+  assert.equal(scrub(message), "Rate limit reached for model in organization org_[hidden] on tokens per minute");
+  assert.equal(new Redactor([]).text(message).includes("org_01k2"), false);
+  assert.equal(JSON.stringify(new Redactor([]).json({ reason: message, list: [message] })).includes("org_01k2"), false);
+  assert.equal(JSON.stringify(new Redactor(["secret-value-1"]).json({ reason: `${message} secret-value-1` })).includes("org_[hidden]"), true);
+  assert.equal(scrub("an organisation_name is not an id"), "an organisation_name is not an id");
 });
 
 test("finalVerdict: no verdict and no review result can produce accept except policy accept with no objection", () => {
@@ -475,7 +548,7 @@ test("finalVerdict: no verdict and no review result can produce accept except po
       const out = finalVerdict(policyOf(verdict), r);
       if (out.verdict === "accept") {
         assert.equal(verdict, "accept", `${verdict} + ${r.kind} became accept`);
-        assert.ok(r.kind === "confirm" || r.kind === "unavailable", `accept survived a ${r.kind}`);
+        assert.equal(r.kind, "confirm", `accept survived a ${r.kind}`);
       }
       if (verdict !== "accept") assert.deepEqual(out, policyOf(verdict), `${verdict} + ${r.kind} changed the policy verdict`);
     }

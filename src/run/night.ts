@@ -35,7 +35,8 @@ import type { WorkOrder } from "../agents/answers.ts";
 import { teamUnavailable, type PrepareResult, type RepairFinding, type ReviewInput, type ReviewResult, type TeamEvent, type TeamEventSink, type TeamTrace } from "../agents/team.ts";
 import { CLAUDE_VENDOR } from "../agents/claude-code.ts";
 import { scrub, vendorOf } from "../agents/models.ts";
-import { readCodeAfter } from "../agents/wide.ts";
+import { readCodeAfter, readReach } from "../agents/wide.ts";
+import { isUnderReview } from "../report/review.ts";
 import { finalVerdict } from "../agents/verdict.ts";
 import type { OracleConfig, ProviderTier } from "../config.ts";
 import { prRepoOf } from "../config.ts";
@@ -672,7 +673,7 @@ function teamLog(run: RunContext, step: "triage" | "review", a: AttemptContext):
         run.ledger.append("agent.answer", { ...labels, agent: event.agent, ...toJson(event.answer) as Record<string, JsonValue> });
         break;
       case "agent.unavailable":
-        run.ledger.append("agent.unavailable", { ...labels, reason: scrub(event.reason) });
+        run.ledger.append("agent.unavailable", { ...labels, reason: scrub(event.reason, MAX_REASON_CHARS) });
         reported.unavailable += 1;
         break;
     }
@@ -684,6 +685,9 @@ function teamLog(run: RunContext, step: "triage" | "review", a: AttemptContext):
   };
   return { sink, rest };
 }
+
+/** An `unavailable` reason may end with the start of the answer that was refused (see team.ts), so it is allowed more than `scrub`'s default. */
+const MAX_REASON_CHARS = 800;
 
 const modelsOf = (trace: TeamTrace | undefined): TeamModel[] | undefined => (trace && trace.agents.length > 0 ? trace.agents.map((t) => ({ agent: t.agent, model: t.model })) : undefined);
 
@@ -699,7 +703,7 @@ async function askTeam<T extends PrepareResult | ReviewResult>(ask: () => Promis
   try {
     const result = await ask();
     // The journal and the state file keep this text, and only the evidence log has a redactor: scrub it here too.
-    return result.kind === "unavailable" ? { ...result, reason: scrub(result.reason) } : result;
+    return result.kind === "unavailable" ? { ...result, reason: scrub(result.reason, MAX_REASON_CHARS) } : result;
   } catch (error) {
     return teamUnavailable(`the agent team failed: ${(error as Error).message.slice(0, 300)}`);
   }
@@ -925,7 +929,8 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
         if (halted(ctx)) return skipped(halted(ctx)!);
         if (!config.agents.enabled) return skipped("the agent team is switched off (agents.enabled is false)");
         const evidence = evidenceOf(ctx);
-        if (decide(evidence, countedSoFar + 1, a.task.maxAttempts).verdict === "provider_retry") return skipped("model provider problem: there is no repair to review");
+        const policy = decide(evidence, countedSoFar + 1, a.task.maxAttempts);
+        if (policy.verdict === "provider_retry") return skipped("model provider problem: there is no repair to review");
         if (!evidence.diff || evidence.diff.files.length === 0) return skipped("the repair made no change: there is nothing to review");
         let diff: string;
         try {
@@ -938,12 +943,18 @@ function attemptSteps(run: RunContext, a: AttemptContext): OmegaDurableTaskStepD
         const triage = prior<TriageResult>(ctx, "triage");
         // A Claude verifier also reads the repaired code around each change. It comes from the worktree, because
         // the change is not committed yet; the Groq models never get it (their free tier takes far less).
-        const after = config.agents.models.verifier.some((model) => vendorOf(model) === CLAUDE_VENDOR) ? readCodeAfter(worktree, diff) : [];
+        const claudeVerifies = config.agents.models.verifier.some((model) => vendorOf(model) === CLAUDE_VENDOR);
+        const after = claudeVerifies ? readCodeAfter(worktree, diff) : [];
+        // ...and the imports and the callers of what it changed, which the diff does not show.
+        const reach = claudeVerifies ? await readReach(worktree, diff, after) : undefined;
         const input: ReviewInput = {
           ...finding(prior<{ code?: RepairFinding["code"] }>(ctx, "plan")?.code ?? []),
           order: triage?.kind === "work_order" ? triage.order : fixedPlanOrder(a.task),
           diff,
           ...(after.length > 0 ? { after } : {}),
+          ...(reach ? { reach } : {}),
+          // A handoff plans another try after a failed repair. When every check passed, there is nothing to plan.
+          ...(policy.verdict === "accept" ? { allowHandoff: false } : {}),
           diffEvidence: evidence.diff,
           ...(evidence.tests ? { tests: evidence.tests } : {}),
           ...(evidence.sonar ? { sonar: evidence.sonar } : {}),
@@ -1364,7 +1375,7 @@ async function oneAttempt(run: RunContext, journal: FileOmegaDurableTaskJournalS
       if (pacingBefore === undefined) delete state.lastRepairStartAt;
       else state.lastRepairStartAt = pacingBefore;
     }
-    run.ledger.append("attempt.finished", { issue: key, attempt: attempt.n, verdict: decision.verdict, failed: decision.failed, unchecked: decision.unchecked, reasons: decision.reasons, pr: attempt.pr ? toJson(attempt.pr) : null });
+    run.ledger.append("attempt.finished", { issue: key, attempt: attempt.n, verdict: decision.verdict, failed: decision.failed, unchecked: decision.unchecked, reasons: decision.reasons, pr: attempt.pr ? toJson(attempt.pr) : null, ...(isUnderReview(decision) ? { underReview: true } : {}) });
     if (decision.verdict === "accept") {
       item.status = attempt.pr ? "verified" : "escalated";
       item.finalReasons = attempt.pr ? decision.reasons : [...decision.reasons, "verified, but the pull request could not be opened"];

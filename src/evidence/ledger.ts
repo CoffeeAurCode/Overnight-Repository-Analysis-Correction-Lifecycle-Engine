@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync, ftruncateSync } from "node:fs";
 import { dirname } from "node:path";
+import { hideOrgIds } from "../util/hide.ts";
 import { stableStringify, type JsonValue } from "../util/json.ts";
 
 export const LEDGER_FORMAT = "oracle-evidence-log/v1";
@@ -48,13 +49,15 @@ export class Redactor {
     return new Redactor([...names, ...keyLike].map((name) => env[name]));
   }
   text(value: string): string {
-    let out = value;
+    let out = hideOrgIds(value);
     for (const secret of this.secrets) out = out.split(secret).join("[redacted]");
     return out;
   }
   json(value: JsonValue): JsonValue {
-    if (this.secrets.length === 0) return value;
     let text = JSON.stringify(value);
+    // Groq's organisation id (`org_...`) is hidden whatever the secrets are.
+    if (this.secrets.length === 0 && !text.includes("org_")) return value;
+    text = hideOrgIds(text);
     for (const secret of this.secrets) {
       const escaped = JSON.stringify(secret).slice(1, -1);
       text = text.split(escaped).join("[redacted]");

@@ -592,6 +592,12 @@ export class NightFeed {
       if (item) item.state = "bad";
       item?.lines.push({ tone: "bad", text: "Thrown away, nothing was pushed", note: reasons });
       this.flash = { mood: "oops", head: "That fix didn’t pass", say: "It goes in the bin. The reason will be in your report.", until };
+    } else if (verdict === "escalate" && d.underReview === true) {
+      // Every check passed and nobody second-guessed it: still `escalated` for the count, but said plainly.
+      this.statuses.set(key, "escalated");
+      if (item) item.state = "warn";
+      item?.lines.push({ tone: "warn", text: "Fix under review: it passed every check, but no second opinion was possible", note: "nothing was pushed; the change is in the report" });
+      this.flash = { mood: "think", head: "This fix is waiting for you", say: "It passed every check but I couldn’t get a second opinion, so it’s waiting in the report.", until };
     } else if (verdict === "escalate") {
       this.statuses.set(key, "escalated");
       if (item) item.state = "warn";

@@ -32,7 +32,7 @@ const base = { type: "result", subtype: "success", is_error: false, usage: { inp
 const behaviour = { normalCase: "same", onError: "same", onCancelOrStop: "same" };
 const schema = flag("--json-schema") ? JSON.parse(flag("--json-schema")) : { properties: {} };
 const offersHandoff = Boolean(schema.properties?.handoff);
-const verdictReply = (verdict, reasons) => ({ oldCode: behaviour, newCode: behaviour, ...(offersHandoff ? { decision: "answer" } : {}), verdict, reasons });
+const verdictReply = (verdict, reasons) => ({ oldCode: behaviour, newCode: behaviour, callers: "none shown", skippedWork: "none", remainingRisk: "none", verdict, ...(reasons === undefined ? {} : { reasons }) });
 
 if (argv.includes("--version")) {
   process.stdout.write("2.1.0 (Claude Code)\n");
@@ -51,7 +51,13 @@ switch (mode) {
     out({ ...base, structured_output: verdictReply("doubt", ["the error path now swallows the exception"]) });
     break;
   case "handoff":
-    out({ ...base, structured_output: { oldCode: behaviour, newCode: behaviour, decision: "handoff", handoff: { agent: "planner", reason: "SonarQube still reports the issue" } } });
+    out({ ...base, structured_output: { oldCode: behaviour, newCode: behaviour, callers: "none shown", skippedWork: "none", remainingRisk: "none", verdict: "handoff", handoff: { agent: "planner", reason: "SonarQube still reports the issue" } } });
+    break;
+  case "confirm-no-reasons":
+    out({ ...base, structured_output: verdictReply("confirm") });
+    break;
+  case "confirm-null-reasons":
+    out({ ...base, structured_output: verdictReply("confirm", null) });
     break;
   case "limit":
     out({ ...base, is_error: true, api_error_status: 429, result: `Claude AI usage limit reached|${Math.floor(Date.now() / 1000) + 7200}` }, 1);

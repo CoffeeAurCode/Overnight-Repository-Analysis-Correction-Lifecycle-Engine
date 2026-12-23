@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { MUG_CSS, mugSvg } from "../brand/mug.ts";
 import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { IssueRecord } from "../run/state.ts";
-import { attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, tierUsage, type ReportInput } from "./morning.ts";
+import { attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, patchLink, tierUsage, type ReportInput } from "./morning.ts";
+import { reviewAttempt } from "./review.ts";
 import { kindOf, laterReason } from "./plain.ts";
 import { attemptTeamNotes } from "./team.ts";
 
@@ -79,7 +80,9 @@ export function renderHtml(input: ReportInput): string {
       ? `${n === 1 ? "It’s a pull request" : "Each one is its own pull request"}. Next: read ${n === 1 ? "it, and merge it if you agree" : "them, and merge the ones you agree with"}.${security && security < n ? ` Start with the ${security === 1 ? "security fix" : `${security} security fixes`}.` : ""}`
       : m.escalated.length
         ? `I couldn’t prove ${count(m.escalated.length, "fix", "fixes")} right or wrong, so ${m.escalated.length === 1 ? "it needs" : "they need"} you. Nothing is merged.`
-        : "Nothing passed every check, so nothing was pushed. The reasons are below.";
+        : m.underReview.length
+          ? `${count(m.underReview.length, "fix", "fixes")} passed every check, but I got no second opinion, so ${m.underReview.length === 1 ? "it is" : "they are"} waiting for you. Nothing is merged.`
+          : "Nothing passed every check, so nothing was pushed. The reasons are below.";
   const mood = n ? "happy" : notStarted || state.stopReason?.startsWith("of an error") ? "oops" : "think";
 
   const fixes = ordered
@@ -98,6 +101,13 @@ export function renderHtml(input: ReportInput): string {
     const pr = openPr(item);
     return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code>${item.finalReasons.length ? `<p class="proof">${plainText(item.finalReasons.join("; "))}</p>` : ""}<details class="tries"><summary>What I tried (${item.attempts.length})</summary><ol>${item.attempts.map((a) => `<li>${a.counted ? "" : "(not counted) "}${plainText(attemptLine(a))}. ${plainText(evidenceLine(a))}${attemptTeamNotes(a).length ? `<br>${plainText(attemptTeamNotes(a).join(" "))}` : ""}</li>`).join("")}</ol></details><p class="proof">${link(item.issueUrl, "See the problem")}${pr ? `, ${link(pr.url, `draft pull request #${pr.number}`)}` : ""}</p></li>`;
   };
+  const reviewStories = (items: IssueRecord[]) =>
+    `<ul class="stories">${items
+      .map((item) => {
+        const a = reviewAttempt(item)!;
+        return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code><p class="proof">${plainText(item.finalReasons.join("; "))}</p><p class="proof">${proof(item)} <a href="${esc(encodeURI(patchLink(item, a)))}">The change (repair.patch)</a>, ${link(item.issueUrl, "See the problem")}</p>${attemptTeamNotes(a).length ? `<p class="proof">${plainText(attemptTeamNotes(a).join(" "))}</p>` : ""}</li>`;
+      })
+      .join("")}</ul>`;
   const stories = (items: IssueRecord[]) => `<ul class="stories">${items.map(story).join("")}</ul>`;
 
   const later = new Map<string, { about: string; items: { file: string; line?: number; rule: string; issueUrl: string; pullRequests?: { number: number; url: string }[] }[] }>();
@@ -136,11 +146,12 @@ ${MUG_CSS}
 ${PAGE_CSS}</style></head><body><main><div class="room"><header><span><span class="brand">ORACLE<i>.</i></span> <span class="tag">Fixes code problems while you sleep</span></span><span>${esc(state.target.repo)}, ${when(ended)}</span></header>
 <section class="scene"><div class="win"><div class="sun"></div><svg class="city" viewBox="0 0 400 120" preserveAspectRatio="none" aria-hidden="true"><path fill="#3b2230" d="M0 120V60H30V40H62V72H80V20H112V66H136V48H170V80H188V30H206V14H214V30H236V70H262V44H300V76H318V56H352V34H378V64H400V120Z"/></svg></div><div class="glow"></div>
 <div class="talk"><h1>${esc(head)}</h1><p class="say">${say}</p>${n ? `<p class="warn">${n === 1 ? "It passed your checks and a fresh scan. That doesn’t prove it’s right" : "They all passed your checks and a fresh scan. That doesn’t prove they’re right"}, so read before you merge.</p><a class="btn" href="#fixes">See the ${n === 1 ? "fix" : `${n} fixes`}</a>` : ""}</div><div class="buddy">${mugSvg(mood)}</div></section>
-<section class="desk">${prs.length ? `<nav class="notes" aria-label="Pull requests">${prs.map(({ item, pr }) => link(pr!.url, String(pr!.number), ` title="${esc(item.message)}"`)).join("")}</nav>` : ""}<p class="tally">${n} to review, ${m.failed.length} thrown away, ${m.escalated.length ? `${m.escalated.length} need you, ` : ""}${leftCount} left for later</p></section></div>
+<section class="desk">${prs.length ? `<nav class="notes" aria-label="Pull requests">${prs.map(({ item, pr }) => link(pr!.url, String(pr!.number), ` title="${esc(item.message)}"`)).join("")}</nav>` : ""}<p class="tally">${n} to review, ${m.failed.length} thrown away, ${m.escalated.length ? `${m.escalated.length} need you, ` : ""}${m.underReview.length ? `${m.underReview.length} under review, ` : ""}${leftCount} left for later</p></section></div>
 <div class="body">
 ${n ? `<h2 id="fixes">${count(n, "fix", "fixes")}, waiting for you</h2><p class="lead">Nothing is merged. Every fix had to make its problem disappear from SonarQube, add no new ones, break no test that worked before, and stay inside the files I planned.</p>${fixes}` : ""}
 ${notStarted ? "" : `<h2>Thrown away</h2>${m.failed.length ? `<p class="lead">I tried these and they didn’t pass. Nothing was pushed.</p>${stories(m.failed)}` : `<p class="lead">Nothing${n ? ". Every fix I finished passed its checks, which is good but not a guarantee" : ""}.</p>`}
 <h2>Needs you</h2>${m.escalated.length ? `<p class="lead">I couldn’t prove these right or wrong, so they’re yours to judge.</p>${stories(m.escalated)}` : `<p class="lead">Nothing got stuck.${n ? " Your only job is reading the pull requests." : ""}</p>`}
+	${m.underReview.length ? `<h2>Fix under review</h2><p class="lead">The tests and SonarQube passed, but I got no second opinion on ${m.underReview.length === 1 ? "this fix" : "these fixes"}, so no pull request was opened. The change is in the patch file.</p>${reviewStories(m.underReview)}` : ""}
 <h2>${leftCount ? `${leftCount} left for later` : "Left for later"}</h2><p class="lead gap">${leftCount ? "I didn’t fix these. Here’s why." : "Nothing."}</p>${left}`}
 ${paused}
 <h2>Can you trust this report?</h2><p class="lead">Every step was written to a log where each line locks the one before it, so edits show up. ${ledger.ok ? "This one is intact." : `<strong class="broken">This one is broken: ${esc(ledger.errors.slice(0, 3).join("; "))}</strong>`}</p>
