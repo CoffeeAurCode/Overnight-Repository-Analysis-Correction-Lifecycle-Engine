@@ -8,6 +8,8 @@ SonarQube finds the issues, [Omega](https://github.com/future-agi/omega) runs th
 
 <br clear="right">
 
+<p align="center"><img src="docs/images/screen-morning-report.png" alt="The morning report: Morning. I fixed 44 problems while you slept." width="100%"><br><em>The morning report after a real run of 6 hours and 17 minutes: 44 pull requests to review, 11 problems left for a person. <a href="runs/">All real runs, with their logs</a></em></p>
+
 ## How a run works
 
 <img src="docs/images/mascot-debugging.png" alt="The mug mascot inspecting a bug with a magnifying glass" width="100" align="right">
@@ -63,6 +65,8 @@ Before and after Tirion, four small agents (Omega agents that hand work to each 
 
 Everything the team does is written to the evidence log as it happens, and the report and each pull request say, for every fix, who planned it, what the Verifier said and on which model.
 
+<p align="center"><img src="docs/images/screen-verifier-says-no.png" alt="The feed of a fix: tests passed, SonarQube is happy, and the Verifier doubts the fix" width="100%"><br><em>A real case: every test passed and SonarQube was happy, but the Verifier saw that a cancelled cleanup would leave connections open. No pull request was opened.</em></p>
+
 ### Verification works on SonarQube Cloud's Free plan
 
 The Free plan only lets you read results for the main branch, so the usual "analyse the repair branch" approach returns HTTP 403. Instead, O.R.A.C.L.E analyses the baseline and each repair as the main branch of a separate public project (`<projectKey>_oracle_verify`) and compares open issues by (rule, file) counts. A count that drops means the target is fixed; a count that rises means a new issue. `fixedInPullRequest` turned out to be silently ignored on SonarQube Cloud, so it is never trusted.
@@ -74,6 +78,8 @@ Each stage is an Omega durable-task step, checkpointed to a journal, so a resume
 To see it, pull the plug: close the terminal, or kill the `node` process, while a run is working. Then run `node bin/oracle.mjs resume`. The dashboard lists the finished steps it is not repeating and starts again at the one that was cut off. It first ends any test suite or repair the dead run left behind, and it refuses to resume a run that is still alive. A half-finished repair continues where it was; a scan or a round of tests that was halfway starts over, because those tools cannot be continued. Everything before it is kept. `test/crash.test.ts` kills real runs with SIGKILL during setup, during a repair, and while a finished repair is being checked.
 
 `Ctrl+P` uses the same mechanism on purpose. The log and the report record every pause and crash: when it happened, for how long, and what was going on. That time does not count towards `run.durationHours`.
+
+<p align="center"><img src="docs/images/screen-resume-after-kill.png" alt="The dashboard after a restart: finished steps are marked already done, not repeating it" width="100%"><br><em>Less than half a minute after the process was killed in the middle of an edit. Finished steps are not repeated, and Tirion goes on in the same session.</em></p>
 
 ### A flaky test can't sink a repair
 
@@ -153,6 +159,8 @@ node bin/oracle.mjs doctor
 ```bash
 node bin/oracle.mjs run
 ```
+
+<p align="center"><img src="docs/images/screen-agents-at-work.png" alt="The live dashboard: Scout, Planner and Engineer have handed over, Tirion is writing the fix" width="100%"><br><em>Scout, Planner and Engineer have handed over, and Tirion is writing the fix.</em></p>
 
 The terminal turns into a live dashboard. The mug on top acts out what is going on (the Scout searching, the Planner at a board, the Engineer writing, the Verifier with a checklist, Tirion typing, a test tube while the tests and the scan run, or asleep on a break), with one plain sentence about it. During a fix, the team panel next to the mug shows who is working, on which model, for how long, and the last handoff with its reason. Below it, every step appears as it happens: the start-up checks, test progress, the files the agent reads, and its edits as a diff. The score stays at the bottom. The mug needs a terminal of at least 78 columns and 24 rows; smaller ones get one line naming who is working.
 
