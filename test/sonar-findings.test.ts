@@ -2,8 +2,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, symlinkSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { extractJson, normalisePath } from "../src/agents/answers.ts";
 import { waitHint } from "../src/agents/models.ts";
+import { hashEntry, Ledger, verifyLedger, verifyLedgerText } from "../src/evidence/ledger.ts";
 import { clean, scannerSaid } from "../src/observe/feed.ts";
 import { effortMinutes } from "../src/pipeline/prioritise.ts";
 import { reportedResetMs } from "../src/repair/providers.ts";
@@ -96,6 +102,69 @@ test("linear: clean removes colours, titles, cut-off sequences and bidirectional
   assert.equal(clean("a\u202eb\u2066c\u2069d\u200be\u200f\x00\x7f\x9f\r\n"), "abcde");
   assert.equal(clean("é 🎉 \u2010\u2070"), "é 🎉 \u2010\u2070");
   quick(clean, `\x1b[${many("1")}`, `\x1b[${many(" ")}`, `\x1b]${many("a")}`, many("\x1b"), many("\x1b["));
+});
+
+const CHILD = fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url));
+const OUTSIDE = fileURLToPath(new URL(".", import.meta.url));
+
+function refused(why: RegExp, ...args: string[]): void {
+  const result = spawnSync(process.execPath, [CHILD, ...args], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, why);
+}
+
+test("crash child: a folder outside the temporary folder is refused", { timeout: 120_000 }, () => {
+  const inside = mkdtempSync(join(tmpdir(), "oracle-guard-"));
+  refused(/not inside the temporary folder/, OUTSIDE);
+  refused(/not inside the temporary folder/, tmpdir());
+  refused(/cannot be resolved/, join(inside, "missing"));
+  refused(/no folder was given/);
+  assert.equal(existsSync(join(OUTSIDE, "origin")), false, "nothing was written there");
+  // A folder inside passes the check, in any case on Windows: the refusal is about the next argument.
+  refused(/unknown mode/, process.platform === "win32" ? inside.toUpperCase() : inside, "nonsense");
+});
+
+test("crash child: a link in the temporary folder that leads outside is refused", { timeout: 60_000 }, (t) => {
+  const link = join(mkdtempSync(join(tmpdir(), "oracle-guard-")), "link");
+  try {
+    symlinkSync(OUTSIDE, link, "junction");
+  } catch {
+    return t.skip("this system does not allow creating a link");
+  }
+  try {
+    refused(/not inside the temporary folder/, link);
+  } finally {
+    unlinkSync(link); // only the link: a cleaner of the temporary folder must not follow it
+  }
+});
+
+const RUN = "20261220-220000Z-ab12";
+const logFile = () => join(mkdtempSync(join(tmpdir(), "oracle-ledger-")), "events.jsonl");
+
+test("verify-log: an escape code in the run id breaks the log and is not repeated", () => {
+  const file = logFile();
+  const ledger = Ledger.open(file, { runId: `${RUN}\x1b[2JFORGED` });
+  ledger.append("run.started");
+  ledger.close();
+  const v = verifyLedger(file);
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.errors, ["event 1: the run id is not valid"]);
+  assert.equal(v.runId, undefined);
+  assert.doesNotMatch(JSON.stringify(v), /FORGED|u001b/);
+});
+
+test("verify-log: no other text from the file is passed on either", () => {
+  const bad = "\x1b]0;FORGED\x07";
+  const good = { format: "oracle-evidence-log/v1" as const, seq: 1, at: "2026-12-20T22:00:00.000Z", runId: RUN, pid: 1, type: "a", data: null, prev: "0".repeat(64) };
+  const line = (over: object) => JSON.stringify({ ...good, hash: hashEntry(good), ...over });
+  // Date.parse accepts any text in brackets after a date, so parsing alone would not be enough.
+  const lines = [line({ format: bad, seq: bad, at: `Sun Dec 20 2026 (${bad})`, hash: bad, prev: bad }), line({ runId: "20261220-220000Z-zz99", at: bad, hash: { toString: bad } }), "null", `"${bad}"`, bad];
+  const v = verifyLedgerText(lines.join("\n"));
+  assert.equal(v.ok, false);
+  assert.equal(v.headHash, "0".repeat(64));
+  assert.equal(v.firstAt, undefined);
+  for (const error of ["event 1: the time is not valid", "event 1: the hash is not valid", "line 2: run id changed", "event 3: not a log entry"]) assert.ok(v.errors.includes(error), v.errors.join("; "));
+  assert.doesNotMatch(JSON.stringify(v), /FORGED|u001b/);
 });
 
 test("byCodeUnit orders like .sort()", () => {

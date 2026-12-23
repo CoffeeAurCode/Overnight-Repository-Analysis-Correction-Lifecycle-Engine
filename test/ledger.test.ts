@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { GENESIS, Ledger, Redactor, verifyLedger } from "../src/evidence/ledger.ts";
 
+/** A run id in the form O.R.A.C.L.E makes: verification refuses any other. */
+const RUN = "20261220-220000Z-ab12";
 const tempFile = () => join(mkdtempSync(join(tmpdir(), "oracle-ledger-")), "events.jsonl");
 
 function clock(start = Date.parse("2026-12-20T22:00:00.000Z"), stepMs = 60_000) {
@@ -14,7 +16,7 @@ function clock(start = Date.parse("2026-12-20T22:00:00.000Z"), stepMs = 60_000) 
 
 test("a fresh log chains every event to the previous one and verifies", () => {
   const file = tempFile();
-  const ledger = Ledger.open(file, { runId: "r1", now: clock() });
+  const ledger = Ledger.open(file, { runId: RUN, now: clock() });
   ledger.append("run.started", { a: 1 });
   ledger.append("heartbeat", { activity: "waiting" });
   const last = ledger.append("run.finished", null);
@@ -37,7 +39,7 @@ test("a fresh log chains every event to the previous one and verifies", () => {
 
 test("editing any field of any line is detected at that line", () => {
   const file = tempFile();
-  const ledger = Ledger.open(file, { runId: "r1", now: clock() });
+  const ledger = Ledger.open(file, { runId: RUN, now: clock() });
   for (let i = 0; i < 5; i++) ledger.append("step", { i });
   ledger.close();
   const lines = readFileSync(file, "utf8").split("\n");
@@ -50,7 +52,7 @@ test("editing any field of any line is detected at that line", () => {
 
 test("deleting or reordering lines breaks the chain", () => {
   const file = tempFile();
-  const ledger = Ledger.open(file, { runId: "r1", now: clock() });
+  const ledger = Ledger.open(file, { runId: RUN, now: clock() });
   for (let i = 0; i < 4; i++) ledger.append("step", { i });
   ledger.close();
   const lines = readFileSync(file, "utf8").trim().split("\n");
@@ -66,28 +68,28 @@ test("deleting or reordering lines breaks the chain", () => {
 
 test("reopening continues the same chain; a tampered log refuses to open", () => {
   const file = tempFile();
-  const first = Ledger.open(file, { runId: "r1", now: clock() });
+  const first = Ledger.open(file, { runId: RUN, now: clock() });
   first.append("a");
   first.close();
-  const second = Ledger.open(file, { runId: "r1", now: clock(Date.parse("2026-12-21T01:00:00Z")) });
+  const second = Ledger.open(file, { runId: RUN, now: clock(Date.parse("2026-12-21T01:00:00Z")) });
   second.append("b");
   second.close();
   const v = verifyLedger(file);
   assert.equal(v.ok, true);
   assert.equal(v.entries, 2);
 
-  assert.throws(() => Ledger.open(file, { runId: "other-run" }), /belongs to run r1/);
+  assert.throws(() => Ledger.open(file, { runId: "other-run" }), /belongs to run 20261220-220000Z-ab12/);
   writeFileSync(file, readFileSync(file, "utf8").replace('"type":"a"', '"type":"x"'));
-  assert.throws(() => Ledger.open(file, { runId: "r1" }), /fails verification/);
+  assert.throws(() => Ledger.open(file, { runId: RUN }), /fails verification/);
 });
 
 test("a torn last line from a crash is quarantined, recorded, and the chain stays intact", () => {
   const file = tempFile();
-  const ledger = Ledger.open(file, { runId: "r1", now: clock() });
+  const ledger = Ledger.open(file, { runId: RUN, now: clock() });
   ledger.append("a");
   ledger.close();
   appendFileSync(file, '{"format":"oracle-evidence-log/v1","seq":2,"at":"2026-12-');
-  const reopened = Ledger.open(file, { runId: "r1", now: clock(Date.parse("2026-12-21T00:00:00Z")) });
+  const reopened = Ledger.open(file, { runId: RUN, now: clock(Date.parse("2026-12-21T00:00:00Z")) });
   reopened.append("b");
   reopened.close();
   const v = verifyLedger(file);
@@ -101,7 +103,7 @@ test("a torn last line from a crash is quarantined, recorded, and the chain stay
 test("secret values never reach the log, wherever they appear", () => {
   const file = tempFile();
   const secret = "sqp_0123456789abcdef0123456789abcdef";
-  const ledger = Ledger.open(file, { runId: "r1", redactor: new Redactor([secret, "short"]) });
+  const ledger = Ledger.open(file, { runId: RUN, redactor: new Redactor([secret, "short"]) });
   ledger.append("scan", { args: [`-Dsonar.token=${secret}`], nested: { msg: `token ${secret} rejected` }, short: "short stays" });
   ledger.close();
   const text = readFileSync(file, "utf8");

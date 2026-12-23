@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync, ftruncateSync } from "node:fs";
 import { dirname } from "node:path";
 import { hideOrgIds } from "../util/hide.ts";
-import { stableStringify, type JsonValue } from "../util/json.ts";
+import { isObject, stableStringify, type JsonValue } from "../util/json.ts";
 
 export const LEDGER_FORMAT = "oracle-evidence-log/v1";
 export const GENESIS = "0".repeat(64);
@@ -183,6 +183,13 @@ export interface LedgerVerification {
   errors: string[];
 }
 
+// Anyone can write or change a log, and what `verify-log` reads from it goes to a terminal. So only
+// values in the form O.R.A.C.L.E itself writes are passed on, and no error repeats text from the file.
+const RUN_ID = /^\d{8}-\d{6}Z-[0-9a-z]{1,4}$/; // see newRunId
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/; // toISOString
+const SHA256 = /^[0-9a-f]{64}$/;
+const hasForm = (value: unknown, form: RegExp): value is string => typeof value === "string" && form.test(value);
+
 export function verifyLedger(path: string): LedgerVerification {
   return verifyLedgerText(readFileSync(path, "utf8"));
 }
@@ -207,15 +214,20 @@ export function verifyLedgerText(text: string): LedgerVerification {
       errors.push(`line ${lineNo}: not valid JSON`);
       return;
     }
+    if (!isObject(entry)) {
+      errors.push(`event ${lineNo}: not a log entry`);
+      return;
+    }
     const { hash, ...body } = entry;
-    if (entry.format !== LEDGER_FORMAT) errors.push(`line ${lineNo}: unknown format ${String(entry.format)}`);
-    if (entry.seq !== lineNo) errors.push(`line ${lineNo}: sequence ${entry.seq}, expected ${lineNo}`);
+    if (entry.format !== LEDGER_FORMAT) errors.push(`line ${lineNo}: unknown format`);
+    if (entry.seq !== lineNo) errors.push(`line ${lineNo}: the sequence number is not ${lineNo}`);
     if (entry.prev !== prev) errors.push(`line ${lineNo}: previous-hash link broken`);
     if (hashEntry(body) !== hash) errors.push(`line ${lineNo}: content does not match its hash`);
-    if (runId === undefined) runId = entry.runId;
-    else if (entry.runId !== runId) errors.push(`line ${lineNo}: run id changed to ${entry.runId}`);
-    const time = Date.parse(entry.at);
-    if (Number.isNaN(time)) errors.push(`line ${lineNo}: bad timestamp`);
+    if (!hasForm(entry.runId, RUN_ID)) errors.push(`event ${lineNo}: the run id is not valid`);
+    else if (runId === undefined) runId = entry.runId;
+    else if (entry.runId !== runId) errors.push(`line ${lineNo}: run id changed`);
+    const time = hasForm(entry.at, ISO_TIME) ? Date.parse(entry.at) : Number.NaN;
+    if (Number.isNaN(time)) errors.push(`event ${lineNo}: the time is not valid`);
     else {
       if (lastTime !== undefined) {
         if (time < lastTime) errors.push(`line ${lineNo}: timestamp goes backwards`);
@@ -227,7 +239,8 @@ export function verifyLedgerText(text: string): LedgerVerification {
       lastTime = time;
     }
     if (!writers.includes(entry.pid)) writers.push(entry.pid);
-    prev = hash;
+    if (hasForm(hash, SHA256)) prev = hash;
+    else errors.push(`event ${lineNo}: the hash is not valid`);
   });
   const spanSeconds = firstAt && lastAt ? (Date.parse(lastAt) - Date.parse(firstAt)) / 1000 : 0;
   return {

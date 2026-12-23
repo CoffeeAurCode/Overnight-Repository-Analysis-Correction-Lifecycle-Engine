@@ -188,26 +188,24 @@ const MAX_IMPORT_LINES_PER_FILE = 80;
 export function importLines(lines: readonly string[], shown: ReadonlySet<number>): { line: number; text: string }[] {
   const out: { line: number; text: string }[] = [];
   let goBlock = false;
-  for (let i = 0; i < lines.length && out.length < MAX_IMPORT_LINES_PER_FILE; i += 1) {
+  let i = 0;
+  while (i < lines.length && out.length < MAX_IMPORT_LINES_PER_FILE) {
     const text = lines[i]!;
+    let end = i; // the last line of what starts here
     if (goBlock) {
       if (/^\s*\)/.test(text)) goBlock = false;
       if (text.trim() !== "" && !shown.has(i + 1)) out.push({ line: i + 1, text });
-      continue;
-    }
-    if (/^\s*import\s*\(\s*(?:\/\/.*)?$/.test(text)) {
+    } else if (/^\s*import\s*\(\s*(?:\/\/.*)?$/.test(text)) {
       goBlock = true;
       if (!shown.has(i + 1)) out.push({ line: i + 1, text });
-      continue;
+    } else if (IMPORT_LINE.test(text)) {
+      for (let depth = opens(text); depth > 0 && end + 1 < lines.length && end - i < 25; ) {
+        end += 1;
+        depth += opens(lines[end]!);
+      }
+      for (let n = i; n <= end; n += 1) if (!shown.has(n + 1)) out.push({ line: n + 1, text: lines[n]! });
     }
-    if (!IMPORT_LINE.test(text)) continue;
-    let end = i;
-    for (let depth = opens(text); depth > 0 && end + 1 < lines.length && end - i < 25; ) {
-      end += 1;
-      depth += opens(lines[end]!);
-    }
-    for (let n = i; n <= end; n += 1) if (!shown.has(n + 1)) out.push({ line: n + 1, text: lines[n]! });
-    i = end;
+    i = end + 1;
   }
   return out;
 }
