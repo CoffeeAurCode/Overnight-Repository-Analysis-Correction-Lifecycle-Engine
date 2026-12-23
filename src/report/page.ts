@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { MUG_CSS, mugSvg } from "../brand/mug.ts";
 import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { IssueRecord } from "../run/state.ts";
-import { attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, patchLink, tierUsage, type ReportInput } from "./morning.ts";
+import { anyConfirm, attemptLine, duration, evidenceLine, lastAttempt, minutes, model, openPr, patchLink, tierUsage, type ReportInput } from "./morning.ts";
 import { reviewAttempt } from "./review.ts";
 import { kindOf, laterReason } from "./plain.ts";
 import { attemptTeamNotes } from "./team.ts";
+import { NO_PROOF, SCAN_FAILED, sentence, whyStopped } from "./words.ts";
 
 const esc = (text: unknown) => String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 /** Links only ever point at web pages, whatever a tool put in the data. */
@@ -44,7 +45,7 @@ function proof(item: IssueRecord): string {
   if (e?.sonar?.ok) {
     const t = e.sonar.target;
     parts.push(`SonarQube: ${t ? `this problem in this file went from ${t.before} to ${t.after}` : e.sonar.targetFixed ? "the problem is gone" : "the problem is still there"}, ${e.sonar.newIssues.length} new.`);
-  } else if (e?.sonar) parts.push("The SonarQube check failed.");
+  } else if (e?.sonar) parts.push(SCAN_FAILED);
   return esc(parts.join(" "));
 }
 
@@ -99,13 +100,26 @@ export function renderHtml(input: ReportInput): string {
 
   const story = (item: IssueRecord) => {
     const pr = openPr(item);
-    return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code>${item.finalReasons.length ? `<p class="proof">${plainText(item.finalReasons.join("; "))}</p>` : ""}<details class="tries"><summary>What I tried (${item.attempts.length})</summary><ol>${item.attempts.map((a) => `<li>${a.counted ? "" : "(not counted) "}${plainText(attemptLine(a))}. ${plainText(evidenceLine(a))}${attemptTeamNotes(a).length ? `<br>${plainText(attemptTeamNotes(a).join(" "))}` : ""}</li>`).join("")}</ol></details><p class="proof">${link(item.issueUrl, "See the problem")}${pr ? `, ${link(pr.url, `draft pull request #${pr.number}`)}` : ""}</p></li>`;
+    const said = new Set<string>();
+    const why = whyStopped(item.finalReasons, said);
+    const others = why?.others.length ? `<ul class="why">${why.others.map((r) => `<li>${plainText(r)}</li>`).join("")}</ul>` : "";
+    const tries = item.attempts
+      .map((a) => {
+        const line = sentence(attemptLine(a, said));
+        const team = attemptTeamNotes(a, said);
+        return `<li>${a.counted ? "" : "(not counted) "}${plainText(line)} ${plainText(evidenceLine(a))}${team.length ? `<br>${plainText(team.join(" "))}` : ""}</li>`;
+      })
+      .join("");
+    return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code>${why ? `<p class="proof">${plainText(why.line)}</p>` : ""}<details class="tries"><summary>What I tried (${item.attempts.length})</summary>${others}<ol>${tries}</ol></details><p class="proof">${link(item.issueUrl, "See the problem")}${pr ? `, ${link(pr.url, `draft pull request #${pr.number}`)}` : ""}</p></li>`;
   };
   const reviewStories = (items: IssueRecord[]) =>
     `<ul class="stories">${items
       .map((item) => {
         const a = reviewAttempt(item)!;
-        return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code><p class="proof">${plainText(item.finalReasons.join("; "))}</p><p class="proof">${proof(item)} <a href="${esc(encodeURI(patchLink(item, a)))}">The change (repair.patch)</a>, ${link(item.issueUrl, "See the problem")}</p>${attemptTeamNotes(a).length ? `<p class="proof">${plainText(attemptTeamNotes(a).join(" "))}</p>` : ""}</li>`;
+        const said = new Set<string>();
+        const why = whyStopped(item.finalReasons, said);
+        const team = attemptTeamNotes(a, said);
+        return `<li><p class="m">${esc(item.message)}</p><code>${place(item)}</code><p class="proof">${plainText(why ? [why.line, ...why.others].join(" ") : "")}</p><p class="proof">${proof(item)} <a href="${esc(encodeURI(patchLink(item, a)))}">The change (repair.patch)</a>, ${link(item.issueUrl, "See the problem")}</p>${team.length ? `<p class="proof">${plainText(team.join(" "))}</p>` : ""}</li>`;
       })
       .join("")}</ul>`;
   const stories = (items: IssueRecord[]) => `<ul class="stories">${items.map(story).join("")}</ul>`;
@@ -148,9 +162,9 @@ ${PAGE_CSS}</style></head><body><main><div class="room"><header><span><span clas
 <div class="talk"><h1>${esc(head)}</h1><p class="say">${say}</p>${n ? `<p class="warn">${n === 1 ? "It passed your checks and a fresh scan. That doesn’t prove it’s right" : "They all passed your checks and a fresh scan. That doesn’t prove they’re right"}, so read before you merge.</p><a class="btn" href="#fixes">See the ${n === 1 ? "fix" : `${n} fixes`}</a>` : ""}</div><div class="buddy">${mugSvg(mood)}</div></section>
 <section class="desk">${prs.length ? `<nav class="notes" aria-label="Pull requests">${prs.map(({ item, pr }) => link(pr!.url, String(pr!.number), ` title="${esc(item.message)}"`)).join("")}</nav>` : ""}<p class="tally">${n} to review, ${m.failed.length} thrown away, ${m.escalated.length ? `${m.escalated.length} need you, ` : ""}${m.underReview.length ? `${m.underReview.length} under review, ` : ""}${leftCount} left for later</p></section></div>
 <div class="body">
-${n ? `<h2 id="fixes">${count(n, "fix", "fixes")}, waiting for you</h2><p class="lead">Nothing is merged. Every fix had to make its problem disappear from SonarQube, add no new ones, break no test that worked before, and stay inside the files I planned.</p>${fixes}` : ""}
+${n ? `<h2 id="fixes">${count(n, "fix", "fixes")}, waiting for you</h2><p class="lead">Nothing is merged. Every fix had to make its problem disappear from SonarQube, add no new ones, break no test that worked before, and stay inside the files I planned.${anyConfirm(state) ? ` ${NO_PROOF}` : ""}</p>${fixes}` : ""}
 ${notStarted ? "" : `<h2>Thrown away</h2>${m.failed.length ? `<p class="lead">I tried these and they didn’t pass. Nothing was pushed.</p>${stories(m.failed)}` : `<p class="lead">Nothing${n ? ". Every fix I finished passed its checks, which is good but not a guarantee" : ""}.</p>`}
-<h2>Needs you</h2>${m.escalated.length ? `<p class="lead">I couldn’t prove these right or wrong, so they’re yours to judge.</p>${stories(m.escalated)}` : `<p class="lead">Nothing got stuck.${n ? " Your only job is reading the pull requests." : ""}</p>`}
+<h2>Needs you</h2>${m.escalated.length ? `<p class="lead">I couldn’t prove these right or wrong, so they’re yours to judge.${!n && anyConfirm(state) ? ` ${NO_PROOF}` : ""}</p>${stories(m.escalated)}` : `<p class="lead">Nothing got stuck.${n ? " Your only job is reading the pull requests." : ""}</p>`}
 	${m.underReview.length ? `<h2>Fix under review</h2><p class="lead">The tests and SonarQube passed, but I got no second opinion on ${m.underReview.length === 1 ? "this fix" : "these fixes"}, so no pull request was opened. The change is in the patch file.</p>${reviewStories(m.underReview)}` : ""}
 <h2>${leftCount ? `${leftCount} left for later` : "Left for later"}</h2><p class="lead gap">${leftCount ? "I didn’t fix these. Here’s why." : "Nothing."}</p>${left}`}
 ${paused}
@@ -174,7 +188,7 @@ code{font:14px "Cascadia Code",Consolas,ui-monospace,monospace;color:var(--coffe
 .body{max-width:1120px;margin:auto;padding:80px var(--px) 100px}h2{font-size:clamp(28px,3vw,42px);margin:88px 0 14px}.body>h2:first-child{margin-top:0}.lead{color:var(--dim);max-width:42em}.gap{margin-bottom:26px}.broken{color:#ff7a7a}
 .g{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.9fr);gap:20px 48px;padding:34px 0;border-top:1px solid var(--line);margin-top:34px}.g+.g{margin-top:0}.gh h3{font-size:23px}.gh b{color:var(--coffee);display:block;margin:6px 0 10px}.gh p{color:var(--dim)}.gh .slow{color:var(--cream);font-weight:600;margin-top:12px}
 ul{list-style:none;margin:0;padding:0}.g li{display:grid;grid-template-columns:58px minmax(0,1fr);gap:14px;padding:14px 0;border-bottom:1px solid #231d1a}.g li:first-child{padding-top:0}.g li:last-child{border:0}.pr{font-weight:900;font-size:20px}.m{font-weight:600;overflow-wrap:anywhere}.proof{color:var(--dim);font-size:14.5px;margin-top:3px;overflow-wrap:anywhere}
-.stories{margin-top:26px}.stories>li{padding:20px 0;border-top:1px solid var(--line)}.tries{border:0;margin:6px 0}.tries summary{display:list-item;list-style:disclosure-closed inside;padding:4px 0;color:var(--dim);font-size:14.5px}.tries[open] summary{list-style-type:disclosure-open}.stories ol{margin:10px 0;padding-left:22px;color:var(--dim);font-size:14.5px;overflow-wrap:anywhere}
+.stories{margin-top:26px}.stories>li{padding:20px 0;border-top:1px solid var(--line)}.tries{border:0;margin:6px 0}.tries summary{display:list-item;list-style:disclosure-closed inside;padding:4px 0;color:var(--dim);font-size:14.5px}.tries[open] summary{list-style-type:disclosure-open}.stories ol{margin:10px 0;padding-left:22px;color:var(--dim);font-size:14.5px;overflow-wrap:anywhere}.tries ul{columns:1;list-style:disc;margin:10px 0;padding:0 0 0 22px;color:var(--dim);font-size:14.5px}
 details{border-top:1px solid var(--line)}summary{display:grid;grid-template-columns:80px minmax(0,1fr);gap:14px;padding:20px 0;cursor:pointer;list-style:none;align-items:start}summary::-webkit-details-marker{display:none}summary b{font-size:36px;font-weight:900;line-height:1}summary span{color:var(--dim)}summary strong{display:block;color:var(--cream);font-size:18px}summary strong:after{content:" (show)";font-weight:500;font-size:14px;color:var(--dim)}details[open]>summary strong:after{content:" (hide)"}details ul{columns:2;column-gap:40px;padding:0 0 24px 94px;font-size:14px}details li{break-inside:avoid;padding:3px 0;overflow-wrap:anywhere}details li span{color:var(--dim)}
 .log{display:flex;flex-wrap:wrap;gap:20px 64px;margin:26px 0;font-weight:600}.log b{display:block;font-size:32px;font-weight:900}
 .tech{margin-top:64px;color:var(--dim);font-size:14.5px}.tech summary{display:block}.tech h3{color:var(--cream);font-size:18px;margin:28px 0 8px}.wide{overflow-x:auto;margin-bottom:14px}table{border-collapse:collapse;width:100%}th,td{text-align:left;border-bottom:1px solid #231d1a;padding:7px 14px 7px 0;vertical-align:top}th{color:var(--cream);font-weight:600}

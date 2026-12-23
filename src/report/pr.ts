@@ -10,6 +10,7 @@ import type { Baseline } from "../run/night.ts";
 import type { AttemptRecord, IssueRecord, RunState, TeamReview, TeamTriage } from "../run/state.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
 import { teamNotes } from "./team.ts";
+import { sentences } from "./words.ts";
 
 export function renderPrBody(input: {
   run: RunState;
@@ -59,7 +60,7 @@ export function renderPrBody(input: {
   if (team.length > 0) {
     lines.push("## The agent team", "");
     for (const note of team) lines.push(`- ${note}`);
-    lines.push("", "The team prepares the work order and gives a second opinion. It can only make the verdict stricter; the checks below decide.", "");
+    lines.push("", "The team prepares the work order. The Verifier gives a second opinion on the evidence, not proof that the fix is right: it can only make the verdict stricter, and the checks below decide.", "");
   }
   lines.push("## Evidence", "");
   lines.push("| Check | Result |", "|---|---|");
@@ -78,7 +79,7 @@ export function renderPrBody(input: {
   lines.push("");
   lines.push("## Acceptance criteria (fixed before the repair)", "");
   for (const c of task.criteria) lines.push(`- ✅ ${c.text}`);
-  lines.push("", `**Decision:** ${decision.verdict}: ${decision.reasons.join("; ")}`, "");
+  lines.push("", `**Decision:** ${decision.verdict}: ${sentences(decision.reasons)}`, "");
   lines.push("<sub>Opened by O.R.A.C.L.E (Overnight Repository Analysis Correction Lifecycle Engine). The repair agent does not verify its own work: tests, the diff check and SonarQube do.</sub>");
   return lines.join("\n");
 }

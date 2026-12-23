@@ -289,10 +289,12 @@ test("the real team's events are in the evidence log once each, in order, and th
   // The morning report and the pull request say what the team did, and do not call it proof.
   const a = state.issues["ISSUE-A"]!;
   const report = readFileSync(join(runDir, "report.md"), "utf8");
-  assert.match(report, /\*\*Agent team:\*\* Planned by the agent team \(Scout on groq:openai\/gpt-oss-120b, Planner on groq:openai\/gpt-oss-120b, Engineer on groq:openai\/gpt-oss-120b\): Remove the unused variable in area\(\) and nothing else\. The Verifier \(on groq:openai\/gpt-oss-120b\) saw nothing to object to\. That is a second opinion on the evidence, not proof that the fix is right\./);
-  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /Planned by the agent team[^<]*The Verifier \(on groq:openai\/gpt-oss-120b\)/);
+  assert.match(report, /\*\*Agent team:\*\* Planned by the agent team \(Scout on GPT-OSS 120B, Planner on GPT-OSS 120B, Engineer on GPT-OSS 120B\): Remove the unused variable in area\(\) and nothing else\. The Verifier \(GPT-OSS 120B\) had no objection\./);
+  assert.match(report, /not proof that a fix is right/);
+  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /Planned by the agent team[^<]*The Verifier \(GPT-OSS 120B\)/);
   const body = readFileSync(join(a.attempts[0]!.evidenceDir, "pr-body.md"), "utf8");
-  assert.match(body, /## The agent team\n\n- Planned by the agent team \(Scout on .*\n- The Verifier \(on groq:openai\/gpt-oss-120b\) saw nothing to object to/);
+  assert.match(body, /## The agent team\n\n- Planned by the agent team \(Scout on .*\n- The Verifier \(GPT-OSS 120B\) had no objection/);
+  assert.match(body, /not proof that the fix is right/);
   assert.doesNotMatch(body + report, /Verifier (proves|has proven|verified that)/i);
 });
 
@@ -325,14 +327,15 @@ test("a doubt is reported with its reasons, and the report shows them for the es
   const answer = log.find((e) => e.type === "agent.answer" && e.data.step === "review")!;
   assert.deepEqual([answer.data.kind, answer.data.reasons], ["doubt", ["the early return hides an error", "no test covers it"]]);
   const report = readFileSync(join(runDir, "report.md"), "utf8");
-  assert.match(report, /\*\*Agent team, attempt 1:\*\* Planned by the agent team .* The Verifier \(on [^)]*\) doubted the fix, so a person has to look at it: the early return hides an error; no test covers it\./);
-  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /doubted the fix, so a person has to look at it: the early return hides an error; no test covers it/);
+  assert.match(report, /\*\*Why a person is needed:\*\* The Verifier stopped this: the early return hides an error\.\n  - no test covers it\./);
+  assert.match(report, /\*\*Agent team, attempt 1:\*\* Planned by the agent team .* The Verifier \([^)]*\) doubted the fix\./);
+  assert.match(readFileSync(join(runDir, "report.html"), "utf8"), /The Verifier stopped this: the early return hides an error\.<\/p><details class="tries">[\s\S]*<li>no test covers it\.<\/li>/);
 });
 
 test("the Scout sending an issue to a person is reported as such, and the report names the Scout's model", { timeout: 120_000 }, async () => {
   const { runDir, log } = await night({ team: realTeam(() => say('{"decision":"needs_person","reason":"this needs a design decision"}')) });
   assert.deepEqual(story(log), ["triage started scout", "triage turn scout", "triage answer scout needs_person"]);
-  assert.match(readFileSync(join(runDir, "report.md"), "utf8"), /The Scout \(on groq:openai\/gpt-oss-20b\) said a person should look at this: this needs a design decision/);
+  assert.match(readFileSync(join(runDir, "report.md"), "utf8"), /The Scout stopped this: this needs a design decision\.[\s\S]*The Scout \(GPT-OSS 20B\) said a person should look at this\./);
 });
 
 test("unavailable is reported once with a scrubbed reason, whether the models failed or all of them were resting", { timeout: 120_000 }, async () => {

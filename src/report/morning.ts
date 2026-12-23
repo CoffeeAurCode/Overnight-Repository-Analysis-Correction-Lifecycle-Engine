@@ -11,6 +11,7 @@ import { duringText, pausedSeconds } from "../run/progress.ts";
 import type { AttemptRecord, IssueRecord, RunState } from "../run/state.ts";
 import { reviewAttempt, underReview } from "./review.ts";
 import { attemptTeamNotes } from "./team.ts";
+import { modelName, NO_PROOF, sentence, sentences, unsaid, whyStopped } from "./words.ts";
 
 export interface ReportInput {
   state: RunState;
@@ -49,6 +50,8 @@ export const patchLink = (item: IssueRecord, a: AttemptRecord): string => `attem
 
 export const lastAttempt = (item: IssueRecord): AttemptRecord | undefined => [...item.attempts].reverse().find((a) => a.decision) ?? item.attempts.at(-1);
 export const openPr = (item: IssueRecord) => [...item.attempts].reverse().find((a) => a.pr && a.pr.finalState !== "closed")?.pr;
+/** Whether any fix shows a Verifier with no objection, so the report has to say once that this is no proof. */
+export const anyConfirm = (state: RunState): boolean => Object.values(state.issues).some((i) => i.attempts.some((a) => a.decision?.review?.kind === "confirm"));
 
 export function duration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
@@ -113,6 +116,7 @@ export function renderMarkdown(input: ReportInput): string {
   }
 
   L.push("## 1. Verified fixes", "");
+  if (anyConfirm(state)) L.push(NO_PROOF, "");
   if (m.verified.length === 0) L.push("_None this run._", "");
   for (const item of m.verified) {
     const a = lastAttempt(item)!;
@@ -120,7 +124,7 @@ export function renderMarkdown(input: ReportInput): string {
     L.push(`### ${item.rule}: ${item.message}`, "");
     L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})`);
     if (pr) L.push(`- **Pull request:** ${pr.url} (opened ${pr.createdAt}, ${pr.finalState === "ready" ? "ready for review" : pr.finalState ?? "open"})`);
-    L.push(`- **Change:** ${a.evidence?.diff ? `${a.evidence.diff.files.map((f) => `\`${f}\``).join(", ")}, +${a.evidence.diff.added} −${a.evidence.diff.removed}` : "?"} · attempt ${a.n} on ${a.tier ?? "?"}${a.model ? ` (${a.model})` : ""}`);
+    L.push(`- **Change:** ${a.evidence?.diff ? `${a.evidence.diff.files.map((f) => `\`${f}\``).join(", ")}, +${a.evidence.diff.added} −${a.evidence.diff.removed}` : "?"} · attempt ${a.n} on ${a.tier ?? "?"}${a.model ? ` (${modelName(a.model)})` : ""}`);
     L.push(`- **Evidence:** ${evidenceLine(a)}`);
     if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team:** ${attemptTeamNotes(a).join(" ")}`);
     L.push(`- **Evidence folder:** \`${a.evidenceDir}\``, "");
@@ -131,9 +135,11 @@ export function renderMarkdown(input: ReportInput): string {
   for (const item of m.failed) {
     L.push(`### ${item.rule}: ${item.message}`, "");
     L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})`);
+    const said = new Set<string>();
     for (const a of item.attempts) {
-      L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)}`);
-      if (attemptTeamNotes(a).length > 0) L.push(`  - Agent team: ${attemptTeamNotes(a).join(" ")}`);
+      L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a, said)}`);
+      const team = attemptTeamNotes(a, said);
+      if (team.length > 0) L.push(`  - Agent team: ${team.join(" ")}`);
     }
     L.push("");
   }
@@ -145,10 +151,16 @@ export function renderMarkdown(input: ReportInput): string {
     const pr = openPr(item);
     L.push(`#### ${item.rule}: ${item.message}`, "");
     L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})${pr ? ` · draft PR ${pr.url}` : ""}`);
-    L.push(`- **Why a person is needed:** ${item.finalReasons.join("; ")}`);
-    for (const a of item.attempts) L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a)} · ${evidenceLine(a)} · patch \`${a.evidenceDir}/repair.patch\``);
-    for (const a of item.attempts) if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team, attempt ${a.n}:** ${attemptTeamNotes(a).join(" ")}`);
-    L.push("");
+    const said = new Set<string>();
+    const why = whyStopped(item.finalReasons, said);
+    if (why) L.push(`- **Why a person is needed:** ${why.line}`, ...why.others.map((r) => `  - ${r}`));
+    const notes: string[] = [];
+    for (const a of item.attempts) {
+      L.push(`- **Attempt ${a.n}** (${a.tier ?? "?"}${a.counted ? "" : ", not counted"}): ${attemptLine(a, said)} · ${evidenceLine(a)} · patch \`${a.evidenceDir}/repair.patch\``);
+      const team = attemptTeamNotes(a, said);
+      if (team.length > 0) notes.push(`- **Agent team, attempt ${a.n}:** ${team.join(" ")}`);
+    }
+    L.push(...notes, "");
   }
   if (m.underReview.length > 0) {
     L.push("### Fix under review", "", "Every check passed (the tests and SonarQube), but the Verifier gave no opinion, so no pull request was opened. The change is in the attempt's patch; read it and decide.", "");
@@ -156,15 +168,18 @@ export function renderMarkdown(input: ReportInput): string {
       const a = reviewAttempt(item)!;
       L.push(`#### ${item.rule}: ${item.message}`, "");
       L.push(`- **Where:** \`${item.file}${item.line ? `:${item.line}` : ""}\` · [issue \`${item.issueKey}\`](${item.issueUrl})`);
-      L.push(`- **Why it waits:** ${item.finalReasons.join("; ")}`);
+      const said = new Set<string>();
+      const why = whyStopped(item.finalReasons, said);
+      if (why) L.push(`- **Why it waits:** ${why.line}`, ...why.others.map((r) => `  - ${r}`));
       L.push(`- **The change:** [\`repair.patch\`](<${patchLink(item, a)}>) (\`${a.evidenceDir}/repair.patch\`) · attempt ${a.n} · ${evidenceLine(a)}`);
-      if (attemptTeamNotes(a).length > 0) L.push(`- **Agent team:** ${attemptTeamNotes(a).join(" ")}`);
+      const team = attemptTeamNotes(a, said);
+      if (team.length > 0) L.push(`- **Agent team:** ${team.join(" ")}`);
       L.push("");
     }
   }
   L.push("", "### Not reached", "");
   if (m.notReached.length === 0) L.push("_None._", "");
-  for (const item of m.notReached) L.push(`- **${item.rule}** in \`${item.file}${item.line ? `:${item.line}` : ""}\` (score ${item.score}): ${item.finalReasons.join("; ") || "not started"} · [issue](${item.issueUrl})`);
+  for (const item of m.notReached) L.push(`- **${item.rule}** in \`${item.file}${item.line ? `:${item.line}` : ""}\` (score ${item.score}): ${sentences(item.finalReasons) || "not started"} · [issue](${item.issueUrl})`);
   L.push("", "### Deferred as out of bounds", "");
   if (outOfBounds.length === 0) L.push("_None._", "");
   else {
@@ -227,10 +242,13 @@ export function evidenceLine(a: AttemptRecord): string {
   return parts.join(" · ") || "none recorded";
 }
 
-export function attemptLine(a: AttemptRecord): string {
+/** The verdict of one attempt and why; reasons the fix already shows (`said`) are not repeated. */
+export function attemptLine(a: AttemptRecord, said: Set<string> = new Set()): string {
   if (a.interrupted) return a.interrupted;
   const d = a.decision;
   if (!d) return "no decision recorded";
-  const failed = d.failed.length ? `failed ${d.failed.map((c) => CRITERION[c] ?? c).join(", ")}: ` : "";
-  return `${d.verdict}: ${failed}${d.reasons.join("; ")}${a.pr ? ` (PR ${a.pr.url}, ${a.pr.finalState ?? "open"})` : ""}`;
+  const failed = d.failed.length ? `failed ${d.failed.map((c) => CRITERION[c] ?? c).join(", ")}` : "";
+  const reasons = unsaid(d.reasons, said).map(sentence).join(" ").replace(/(?<!\.)\.$/, "");
+  const why = [failed, reasons].filter(Boolean).join(": ");
+  return `${d.verdict}${why ? `: ${why}` : ""}${a.pr ? ` (PR ${a.pr.url}, ${a.pr.finalState ?? "open"})` : ""}`;
 }
