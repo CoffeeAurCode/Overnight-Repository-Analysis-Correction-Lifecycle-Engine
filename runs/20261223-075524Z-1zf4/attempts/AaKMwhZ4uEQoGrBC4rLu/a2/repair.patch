@@ -1,0 +1,57 @@
+diff --git a/bolna/synthesizer/stream_synthesizer.py b/bolna/synthesizer/stream_synthesizer.py
+index 2fef40f0..6aaa8631 100644
+--- a/bolna/synthesizer/stream_synthesizer.py
++++ b/bolna/synthesizer/stream_synthesizer.py
+@@ -435,15 +435,12 @@ class StreamSynthesizer(BaseSynthesizer):
+     # cleanup() — cancel tasks and close WS
+     # ------------------------------------------------------------------
+ 
+-    async def cleanup(self):
+-        self.conversation_ended = True
+-        logger.info(f"Cleaning up {self.provider_name} synthesizer tasks")
+-
++    async def _cancel_sender_task(self):
+         if self.sender_task:
+-            try:
+-                self.sender_task.cancel()
+-                await self.sender_task
+-            except asyncio.CancelledError:
++            self.sender_task.cancel()
++            # wait() does not raise the sender's own outcome, so a CancelledError here is cleanup()'s own.
++            await asyncio.wait([self.sender_task])
++            if self.sender_task.cancelled():
+                 logger.info(f"{self.provider_name} sender task cancelled during cleanup.")
+                 # Always stamp cancellation — even if sequence_id is None the event is useful
+                 _t = self.task_manager_instance
+@@ -457,14 +454,21 @@ class StreamSynthesizer(BaseSynthesizer):
+                         "message_category": self.current_message_category,
+                     }
+                 )
+-            except Exception as e:
+-                logger.warning(f"Error cancelling {self.provider_name} sender task: {e}")
++            elif self.sender_task.exception() is not None:
++                logger.warning(f"Error cancelling {self.provider_name} sender task: {self.sender_task.exception()}")
+ 
+-        ws = self.websocket
+-        if ws:
+-            try:
+-                await ws.close()
+-            except Exception as e:
+-                logger.error(f"Error closing {self.provider_name} WebSocket: {e}")
+-        self.websocket = None
+-        logger.info(f"{self.provider_name} WebSocket connection closed.")
++    async def cleanup(self):
++        self.conversation_ended = True
++        logger.info(f"Cleaning up {self.provider_name} synthesizer tasks")
++
++        try:
++            await self._cancel_sender_task()
++        finally:
++            ws = self.websocket
++            if ws:
++                try:
++                    await ws.close()
++                except Exception as e:
++                    logger.error(f"Error closing {self.provider_name} WebSocket: {e}")
++            self.websocket = None
++            logger.info(f"{self.provider_name} WebSocket connection closed.")

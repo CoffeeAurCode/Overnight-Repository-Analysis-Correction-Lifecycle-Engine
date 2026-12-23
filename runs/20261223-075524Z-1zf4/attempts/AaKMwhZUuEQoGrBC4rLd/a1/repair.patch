@@ -1,0 +1,22 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..a87141ed 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -9133,11 +9133,13 @@ class TaskManager(BaseManager):
+         self.response_in_pipeline = True
+         task = asyncio.create_task(self._run_llm_task(create_ws_data_packet(injected_message, meta_info)))
+         self.llm_task = task
+-        try:
+-            await task
+-        except asyncio.CancelledError:
++        # An interruption cancels only `task`, which gather hands back as a result so the completion
++        # loop carries on; a cancel of this caller still cancels `task` and propagates.
++        (outcome,) = await asyncio.gather(task, return_exceptions=True)
++        if isinstance(outcome, asyncio.CancelledError):
+             logger.info("Silence repeat generation cancelled by interruption")
+-            return
++        elif isinstance(outcome, BaseException):
++            raise outcome
+ 
+     def _trunk_transfer_ringing(self) -> bool:
+         """A trunk transfer rings with the fork still attached; the media node ends the call if it fails."""

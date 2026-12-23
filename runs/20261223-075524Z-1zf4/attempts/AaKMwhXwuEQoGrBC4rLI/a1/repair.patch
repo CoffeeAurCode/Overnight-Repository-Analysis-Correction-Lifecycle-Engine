@@ -1,0 +1,22 @@
+diff --git a/bolna/transcriber/soniox_transcriber.py b/bolna/transcriber/soniox_transcriber.py
+index 11c06f93..00ce27c5 100644
+--- a/bolna/transcriber/soniox_transcriber.py
++++ b/bolna/transcriber/soniox_transcriber.py
+@@ -604,12 +604,12 @@ class SonioxTranscriber(BaseTranscriber):
+         ]:
+             if task is not None and not task.done():
+                 task.cancel()
+-                try:
+-                    await task
+-                except asyncio.CancelledError:
++                # gather returns the task's own outcome, so only a cancellation of cleanup() itself raises here.
++                [result] = await asyncio.gather(task, return_exceptions=True)
++                if isinstance(result, asyncio.CancelledError):
+                     logger.info(f"Soniox {task_name} cancelled")
+-                except Exception as e:
+-                    logger.warning(f"Error cancelling Soniox {task_name}: {e}")
++                elif isinstance(result, Exception):
++                    logger.warning(f"Error cancelling Soniox {task_name}: {result}")
+ 
+         if self.websocket_connection is not None:
+             try:

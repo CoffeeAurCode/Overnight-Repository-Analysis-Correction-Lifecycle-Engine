@@ -1,0 +1,24 @@
+diff --git a/bolna/lid/soniox.py b/bolna/lid/soniox.py
+index c666bf58..118f68ee 100644
+--- a/bolna/lid/soniox.py
++++ b/bolna/lid/soniox.py
+@@ -43,6 +43,8 @@ class SonioxLID(LIDBackend):
+             self._input_sr = int(config.get("sampling_rate", 16000))
+         self.set_input_audio_format(self._audio_format, self._input_sr)
+         self._pending = self._empty_pending()
++        # The event loop only holds tasks weakly; keep callbacks alive until they finish.
++        self._callback_tasks: set[asyncio.Task] = set()
+ 
+     @staticmethod
+     def _empty_pending() -> dict:
+@@ -92,7 +94,9 @@ class SonioxLID(LIDBackend):
+         self.segments_received += 1
+         self._accumulate(text, lang, audio_s, prob=prob)
+         if self.on_language is not None and lang:
+-            asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
++            task = asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
++            self._callback_tasks.add(task)
++            task.add_done_callback(self._callback_tasks.discard)
+ 
+     def _handle_message(self, data: dict):
+         if data.get("error_code") is not None:

@@ -1,0 +1,13 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..48902a50 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -7360,7 +7360,7 @@ class TaskManager(BaseManager):
+                 except asyncio.TimeoutError:
+                     pass
+         except asyncio.CancelledError:
+-            pass
++            raise
+         except Exception as e:
+             logger.error(f"LanguageSwitcher: idle watcher error: {e}\n{traceback.format_exc()}")
+ 

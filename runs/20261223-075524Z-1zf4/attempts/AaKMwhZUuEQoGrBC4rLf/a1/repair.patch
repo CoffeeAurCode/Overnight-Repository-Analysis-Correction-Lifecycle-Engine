@@ -1,0 +1,31 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..7352a4c7 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -10151,6 +10151,7 @@ class TaskManager(BaseManager):
+     async def run(self):
+         self._component_error = None  # Reset for each run
+         self._error_logged = False
++        cancellation = None
+         try:
+             if self._is_conversation_task():
+                 logger.info("started running")
+@@ -10295,6 +10296,8 @@ class TaskManager(BaseManager):
+         except asyncio.CancelledError as e:
+             traceback.print_exc()
+             logger.info(f"Websocket got cancelled {self.task_id}")
++            cancellation = e
++            raise
+ 
+         except Exception as e:
+             # Cancel all tasks on error
+@@ -10725,6 +10728,9 @@ class TaskManager(BaseManager):
+                 self.request_logs.clear()
+                 self.function_tool_api_call_details.clear()
+ 
++            # The return below would otherwise discard the re-raised cancellation.
++            if cancellation is not None:
++                raise cancellation
+             return output
+ 
+     async def handle_cancellation(self, message):

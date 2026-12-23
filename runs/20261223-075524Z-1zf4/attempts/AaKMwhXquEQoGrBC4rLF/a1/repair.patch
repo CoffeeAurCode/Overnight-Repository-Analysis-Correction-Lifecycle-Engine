@@ -1,0 +1,12 @@
+diff --git a/bolna/transcriber/transcriber_pool.py b/bolna/transcriber/transcriber_pool.py
+index f636e43f..9ebcf290 100644
+--- a/bolna/transcriber/transcriber_pool.py
++++ b/bolna/transcriber/transcriber_pool.py
+@@ -366,6 +366,7 @@ class TranscriberPool:
+                 await asyncio.sleep(self._KEEPALIVE_INTERVAL)
+         except asyncio.CancelledError:
+             logger.info("TranscriberPool: standby keepalive cancelled")
++            raise
+ 
+     async def _start_lid_tap(self) -> None:
+         """Instantiate and connect the configured LID provider."""

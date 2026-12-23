@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/soniox_synthesizer.py b/bolna/synthesizer/soniox_synthesizer.py
+index e7dd4edc..198f03e5 100644
+--- a/bolna/synthesizer/soniox_synthesizer.py
++++ b/bolna/synthesizer/soniox_synthesizer.py
+@@ -294,6 +294,7 @@ class SonioxSynthesizer(StreamSynthesizer):
+ 
+         except asyncio.CancelledError:
+             logger.info("Soniox TTS sender task was cancelled.")
++            raise
+         except Exception as e:
+             logger.error(f"Unexpected error in Soniox TTS sender: {e}")
+ 

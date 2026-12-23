@@ -1,0 +1,21 @@
+diff --git a/bolna/input_handlers/dtmf.py b/bolna/input_handlers/dtmf.py
+index 9d592847..2b28e711 100644
+--- a/bolna/input_handlers/dtmf.py
++++ b/bolna/input_handlers/dtmf.py
+@@ -7,7 +7,6 @@ still gets through.
+ 
+ import asyncio
+ import os
+-import time
+ from collections.abc import Callable
+ 
+ from bolna.helpers.logger_config import configure_logger
+@@ -63,7 +62,7 @@ class DtmfAccumulator:
+ 
+     async def _expire(self) -> None:
+         try:
+-            time.sleep(DTMF_INTERDIGIT_TIMEOUT_S)
++            await asyncio.sleep(DTMF_INTERDIGIT_TIMEOUT_S)
+         except asyncio.CancelledError:
+             return
+         self._timer = None

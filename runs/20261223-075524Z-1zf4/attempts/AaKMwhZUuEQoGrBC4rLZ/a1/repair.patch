@@ -1,0 +1,22 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..6b8785f2 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -3805,11 +3805,13 @@ class TaskManager(BaseManager):
+         self.response_in_pipeline = True
+         task = asyncio.create_task(self._run_llm_task(create_ws_data_packet("", meta_info)))
+         self.llm_task = task
+-        try:
+-            await task
+-        except asyncio.CancelledError:
++        # gather reports an interrupted LLM task as a result, while cancellation of this
++        # coroutine still cancels the task and propagates to the caller.
++        (outcome,) = await asyncio.gather(task, return_exceptions=True)
++        if isinstance(outcome, asyncio.CancelledError):
+             logger.info("Proactive generation cancelled by interruption")
+-            return
++        elif isinstance(outcome, BaseException):
++            raise outcome
+ 
+     async def __process_end_of_conversation(self):
+         if self._end_of_conversation_in_progress or self.conversation_ended:

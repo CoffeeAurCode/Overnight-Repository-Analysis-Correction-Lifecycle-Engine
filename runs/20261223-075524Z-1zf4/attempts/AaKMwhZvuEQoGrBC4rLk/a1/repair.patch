@@ -1,0 +1,20 @@
+diff --git a/bolna/synthesizer/synthesizer_pool.py b/bolna/synthesizer/synthesizer_pool.py
+index d8a1b24a..8e227ede 100644
+--- a/bolna/synthesizer/synthesizer_pool.py
++++ b/bolna/synthesizer/synthesizer_pool.py
+@@ -411,9 +411,13 @@ class SynthesizerPool:
+             if self._gen_task and not self._gen_task.done():
+                 self._gen_task.cancel()
+                 try:
+-                    await self._gen_task
++                    # wait() does not raise the old task's cancellation, so only a cancelled switch() lands below.
++                    await asyncio.wait([self._gen_task])
+                 except asyncio.CancelledError:
+-                    pass
++                    # The switch is abandoned: the voice still active needs its receiver back.
++                    self._gen_task = asyncio.create_task(self._run_generate(old))
++                    self.close_later(label, reason="not_switched")
++                    raise
+                 logger.info(f"SynthesizerPool: cancelled generate task for '{old}'")
+ 
+             self.active_label = label

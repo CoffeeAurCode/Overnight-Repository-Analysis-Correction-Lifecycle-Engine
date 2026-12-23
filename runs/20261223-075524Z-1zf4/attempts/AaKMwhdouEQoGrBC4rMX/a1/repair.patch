@@ -1,0 +1,13 @@
+diff --git a/bolna/output_handlers/telephony_providers/freeswitch.py b/bolna/output_handlers/telephony_providers/freeswitch.py
+index 9a8f83ed..ca7ce42c 100644
+--- a/bolna/output_handlers/telephony_providers/freeswitch.py
++++ b/bolna/output_handlers/telephony_providers/freeswitch.py
+@@ -151,7 +151,7 @@ class FreeSwitchOutputHandler(DefaultOutputHandler):
+             if self.input_handler and self.input_handler.is_audio_being_played_to_user():
+                 self.input_handler.update_is_audio_being_played(False, AudioPlaybackReason.FREESWITCH_PLAYOUT_TIMER)
+         except asyncio.CancelledError:
+-            pass  # interrupted → playout aborted
++            raise  # interrupted → playout aborted
+ 
+     async def handle(self, packet):
+         if self._closed:

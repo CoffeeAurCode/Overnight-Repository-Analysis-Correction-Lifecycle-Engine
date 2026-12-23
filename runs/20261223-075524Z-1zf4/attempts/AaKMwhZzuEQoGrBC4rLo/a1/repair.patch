@@ -1,0 +1,44 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..da906622 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -304,24 +304,25 @@ class OPENAISynthesizer(BaseSynthesizer):
+ 
+         reading = asyncio.ensure_future(read())
+         self._wake = asyncio.get_running_loop().create_future()
+-        cancelled = False
+         try:
+             await asyncio.wait({reading, self._wake}, return_when=asyncio.FIRST_COMPLETED)
+-        except asyncio.CancelledError:
+-            cancelled = True
+-        self._wake = None
+-        if not reading.done():
+-            reading.cancel()
+-        # The stream is closed next, so the read must have stopped running, however often this task is cancelled.
+-        while not reading.done():
+-            try:
+-                await asyncio.wait({reading})
+-            except asyncio.CancelledError:
+-                cancelled = True
+-        if cancelled:
++        finally:
++            # A cancel of the wait above propagates by itself once this block ends.
++            self._wake = None
++            if not reading.done():
++                reading.cancel()
++            # The stream is closed next, so the read must have stopped running, however often this task is cancelled.
++            cancelled = False
++            while not reading.done():
++                try:
++                    await asyncio.wait({reading})
++                except asyncio.CancelledError:
++                    cancelled = True
++            # Marks a failed read as retrieved, for when a cancel means its result is never asked for.
+             if not reading.cancelled():
+                 reading.exception()
+-            raise asyncio.CancelledError
++            if cancelled:
++                raise asyncio.CancelledError
+         if reading.cancelled():
+             return _WOKEN
+         return reading.result()

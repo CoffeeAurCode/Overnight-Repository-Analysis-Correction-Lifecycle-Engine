@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/elevenlabs_synthesizer.py b/bolna/synthesizer/elevenlabs_synthesizer.py
+index e69e1270..101a6148 100644
+--- a/bolna/synthesizer/elevenlabs_synthesizer.py
++++ b/bolna/synthesizer/elevenlabs_synthesizer.py
+@@ -902,6 +902,7 @@ class ElevenlabsV3Synthesizer(ElevenlabsBase):
+ 
+         except asyncio.CancelledError:
+             logger.info("Sender task was cancelled.")
++            raise
+         except Exception as e:
+             logger.error(f"Unexpected error in sender: {e}")
+ 

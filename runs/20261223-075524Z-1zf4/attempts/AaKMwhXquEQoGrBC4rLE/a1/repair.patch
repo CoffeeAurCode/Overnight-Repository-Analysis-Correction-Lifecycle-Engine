@@ -1,0 +1,12 @@
+diff --git a/bolna/transcriber/transcriber_pool.py b/bolna/transcriber/transcriber_pool.py
+index f636e43f..38a7e33a 100644
+--- a/bolna/transcriber/transcriber_pool.py
++++ b/bolna/transcriber/transcriber_pool.py
+@@ -329,6 +329,7 @@ class TranscriberPool:
+                 logger.info(f"TranscriberPool: dropped standby '{label}' output ({kind}), active='{self.active_label}'")
+         except asyncio.CancelledError:
+             logger.info(f"TranscriberPool: output forwarder for '{label}' cancelled")
++            raise
+ 
+     async def _standby_keepalive(self):
+         """Periodically send silence frames to standby transcribers.

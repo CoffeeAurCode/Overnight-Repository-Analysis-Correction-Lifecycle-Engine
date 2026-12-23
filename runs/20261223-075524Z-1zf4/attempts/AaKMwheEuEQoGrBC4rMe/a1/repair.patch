@@ -1,0 +1,13 @@
+diff --git a/bolna/lid/soniox.py b/bolna/lid/soniox.py
+index c666bf58..f701e6a5 100644
+--- a/bolna/lid/soniox.py
++++ b/bolna/lid/soniox.py
+@@ -144,8 +144,6 @@ class SonioxLID(LIDBackend):
+                 if chunk is None:
+                     break
+                 await self._ws.send(chunk)
+-        except asyncio.CancelledError:
+-            pass
+         except Exception as e:
+             logger.error(f"SonioxLID sender error: {e}")
+             self._schedule_reconnect("sender error")

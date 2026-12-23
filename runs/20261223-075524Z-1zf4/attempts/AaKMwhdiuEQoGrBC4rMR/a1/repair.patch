@@ -1,0 +1,16 @@
+diff --git a/bolna/input_handlers/dtmf.py b/bolna/input_handlers/dtmf.py
+index 9d592847..7d5033a6 100644
+--- a/bolna/input_handlers/dtmf.py
++++ b/bolna/input_handlers/dtmf.py
+@@ -62,10 +62,7 @@ class DtmfAccumulator:
+         self._timer = asyncio.create_task(self._expire())
+ 
+     async def _expire(self) -> None:
+-        try:
+-            time.sleep(DTMF_INTERDIGIT_TIMEOUT_S)
+-        except asyncio.CancelledError:
+-            return
++        time.sleep(DTMF_INTERDIGIT_TIMEOUT_S)
+         self._timer = None
+         if self._digits:
+             logger.info(f"DTMF inter-digit timeout, submitting '{self._digits}'")

@@ -1,0 +1,21 @@
+diff --git a/bolna/output_handlers/telephony_providers/sip_trunk.py b/bolna/output_handlers/telephony_providers/sip_trunk.py
+index 0c882250..fb99870d 100644
+--- a/bolna/output_handlers/telephony_providers/sip_trunk.py
++++ b/bolna/output_handlers/telephony_providers/sip_trunk.py
+@@ -96,6 +96,7 @@ class SipTrunkOutputHandler(TelephonyOutputHandler):
+         self._response_audio_duration: float = 0.0  # accumulated seconds of audio
+         self._bytes_sent: int = 0  # bytes sent this response (rate limiting)
+         self._settle_task: asyncio.Task | None = None
++        self._hangup_task: asyncio.Task | None = None
+         self._pending_finish: bool = False
+         self._current_sequence_id: int | None = None  # track sequence to detect new responses
+ 
+@@ -534,7 +535,7 @@ class SipTrunkOutputHandler(TelephonyOutputHandler):
+     def set_hangup_sent(self):
+         super().set_hangup_sent()
+         try:
+-            asyncio.create_task(self.send_hangup())
++            self._hangup_task = asyncio.create_task(self.send_hangup())
+         except Exception as e:
+             logger.error(f"sip-trunk send_hangup: {e}")
+ 

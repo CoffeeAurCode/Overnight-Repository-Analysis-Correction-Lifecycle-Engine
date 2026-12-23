@@ -1,0 +1,30 @@
+diff --git a/bolna/synthesizer/openai_synthesizer.py b/bolna/synthesizer/openai_synthesizer.py
+index fd09f5c6..7eeaa5e1 100644
+--- a/bolna/synthesizer/openai_synthesizer.py
++++ b/bolna/synthesizer/openai_synthesizer.py
+@@ -310,14 +310,21 @@ class OPENAISynthesizer(BaseSynthesizer):
+         except asyncio.CancelledError:
+             cancelled = True
+         self._wake = None
+-        if not reading.done():
+-            reading.cancel()
++
+         # The stream is closed next, so the read must have stopped running, however often this task is cancelled.
+-        while not reading.done():
++        async def stop_reading():
+             try:
+                 await asyncio.wait({reading})
+             except asyncio.CancelledError:
+-                cancelled = True
++                await stop_reading()
++                raise
++
++        try:
++            if not reading.done():
++                reading.cancel()
++                await stop_reading()
++        except asyncio.CancelledError:
++            cancelled = True
+         if cancelled:
+             if not reading.cancelled():
+                 reading.exception()

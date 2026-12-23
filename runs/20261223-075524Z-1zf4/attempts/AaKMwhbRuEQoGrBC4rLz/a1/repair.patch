@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/navana_synthesizer.py b/bolna/synthesizer/navana_synthesizer.py
+index 761b7602..d101fd1d 100644
+--- a/bolna/synthesizer/navana_synthesizer.py
++++ b/bolna/synthesizer/navana_synthesizer.py
+@@ -282,6 +282,7 @@ class NavanaSynthesizer(StreamSynthesizer):
+ 
+         except asyncio.CancelledError:
+             logger.info("Navana sender task was cancelled.")
++            raise
+         except Exception as e:
+             logger.error(f"Unexpected error in Navana sender: {e}")
+ 

@@ -1,0 +1,16 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..c0beb68c 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -586,9 +586,9 @@ def enrich_context_with_time_variables(context_data, timezone):
+     if context_data is None:
+         return
+     if isinstance(timezone, str):
+-        import pytz
++        from zoneinfo import ZoneInfo
+ 
+-        timezone = pytz.timezone(timezone)
++        timezone = ZoneInfo(timezone)
+     now = datetime.now(timezone)
+     recipient_data = context_data.setdefault("recipient_data", {})
+     if isinstance(recipient_data, dict):

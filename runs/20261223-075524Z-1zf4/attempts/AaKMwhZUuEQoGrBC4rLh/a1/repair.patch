@@ -1,0 +1,20 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..24e666d2 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -10211,6 +10211,15 @@ class TaskManager(BaseManager):
+                     # torn down before it ever got going, which is indistinguishable from a
+                     # clean finish in the log otherwise.
+                     logger.info(f"Conversation tasks cancelled | pending={sum(1 for t in tasks if not t.done())}")
++                    # The raise skips the settling below, so keep the transcript trimmed to what was heard.
++                    if self.hangup_triggered and not self.conversation_ended:
++                        await self.wait_for_current_message()
++                    marks = self.mark_event_meta_data.mark_event_meta_data
++                    if marks or self.tools["input"].response_heard_by_user:
++                        await self.sync_history(marks.items(), time.time(), extend_with_playback_estimate=True)
++                    self.tools["input"].reset_response_heard_by_user()
++                    self.conversation_ended = True
++                    raise
+                 except Exception as e:
+                     if not isinstance(e, BolnaComponentError):
+                         logger.error(f"Error: {e}")

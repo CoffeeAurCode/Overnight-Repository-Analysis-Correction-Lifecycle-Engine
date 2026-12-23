@@ -1,0 +1,25 @@
+diff --git a/bolna/llms/openai_llm.py b/bolna/llms/openai_llm.py
+index 52deb516..9cec27c6 100644
+--- a/bolna/llms/openai_llm.py
++++ b/bolna/llms/openai_llm.py
+@@ -50,6 +50,9 @@ RESPONSES_WS_HOSTS = frozenset({"api.openai.com", "eu.api.openai.com", "in.api.o
+ # OpenAI cannot continue from the chained previous_response_id: the turn is re-run on full history
+ STALE_CHAIN_ERROR_CODES = ("previous_response_not_found", "unsupported_native_response_reference")
+ 
++# The event loop holds tasks only weakly; a discarded socket's close can outlive its connection object.
++_CLOSING_SOCKETS: set[asyncio.Task] = set()
++
+ 
+ def responses_ws_url(base_url: Optional[str]) -> Optional[str]:
+     """The Responses WebSocket URL for this endpoint, or None when it only streams over HTTP."""
+@@ -179,7 +182,9 @@ class OpenAIWSConnection:
+         ws, self._ws = self._ws, None
+         self._needs_reset = False
+         if ws is not None:
+-            asyncio.ensure_future(self._close_quietly(ws))
++            task = asyncio.ensure_future(self._close_quietly(ws))
++            _CLOSING_SOCKETS.add(task)
++            task.add_done_callback(_CLOSING_SOCKETS.discard)
+         if prewarm:
+             self.start_connect()
+ 

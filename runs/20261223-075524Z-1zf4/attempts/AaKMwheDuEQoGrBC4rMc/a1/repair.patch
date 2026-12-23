@@ -1,0 +1,19 @@
+diff --git a/bolna/lid/base.py b/bolna/lid/base.py
+index 89d27d58..7eb99d79 100644
+--- a/bolna/lid/base.py
++++ b/bolna/lid/base.py
+@@ -181,10 +181,10 @@ class LIDBackend:
+         for task in (self._sender_task, self._receiver_task):
+             if task and not task.done():
+                 task.cancel()
+-                try:
+-                    await task
+-                except asyncio.CancelledError:
+-                    pass
++                # wait() does not raise the child's CancelledError, but a cancel of stop() itself still propagates.
++                await asyncio.wait([task])
++                if not task.cancelled():
++                    task.result()
+         if self._ws:
+             try:
+                 await self._ws.close()

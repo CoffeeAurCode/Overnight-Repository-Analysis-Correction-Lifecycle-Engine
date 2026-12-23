@@ -1,0 +1,16 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..e6bc2885 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -364,9 +364,9 @@ async def store_file(
+                     data = file_data
+                     f.write(data)
+             else:
+-                with open(f"{dir_name}/{file_key}", "wb") as f:
++                async with aiofiles.open(f"{dir_name}/{file_key}", "wb") as f:
+                     data = file_data
+-                    f.write(data)
++                    await f.write(data)
+             return True
+         except Exception as e:
+             logger.error(f"Could not save local file {e}")

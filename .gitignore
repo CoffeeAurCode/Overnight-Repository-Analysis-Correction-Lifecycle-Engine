@@ -24,6 +24,8 @@ runs/*
 !runs/20261221-050430Z-09jm/
 !runs/20261221-184612Z-leo9/
 !runs/20261223-011137Z-hj33/
+!runs/20261223-071530Z-6wal/
+!runs/20261223-075524Z-1zf4/
 runs/*/*
 !runs/*/report.html
 !runs/*/report.md

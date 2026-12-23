@@ -1,0 +1,120 @@
+diff --git a/.oracle_tmp_check.py b/.oracle_tmp_check.py
+new file mode 100644
+index 00000000..965b24a7
+--- /dev/null
++++ b/.oracle_tmp_check.py
+@@ -0,0 +1,46 @@
++import asyncio
++from unittest.mock import AsyncMock, MagicMock
++
++from bolna.synthesizer.stream_synthesizer import StreamSynthesizer
++
++
++def make(coro):
++    s = MagicMock()
++    s.provider_name = "x"
++    s.task_manager_instance = None
++    s.sender_task = asyncio.create_task(coro)
++    s.websocket = AsyncMock()
++    return s, s.websocket
++
++
++async def stubborn():
++    try:
++        await asyncio.sleep(9)
++    except asyncio.CancelledError:
++        await asyncio.sleep(0.1)
++        raise
++
++
++async def boom():
++    raise ValueError("boom")
++
++
++async def main():
++    for coro, stamped in ((asyncio.sleep(9), 1), (boom(), 0), (asyncio.sleep(0), 0)):
++        s, ws = make(coro)
++        await asyncio.sleep(0.01)
++        await StreamSynthesizer.cleanup(s)
++        assert s._upsert_turn_latency.call_count == stamped
++        ws.close.assert_awaited_once()
++    s, ws = make(stubborn())
++    await asyncio.sleep(0.01)
++    outer = asyncio.create_task(StreamSynthesizer.cleanup(s))
++    await asyncio.sleep(0.01)
++    outer.cancel()
++    await asyncio.wait([outer])
++    assert outer.cancelled()
++    ws.close.assert_awaited_once()
++    print("OK")
++
++
++asyncio.run(main())
+diff --git a/bolna/synthesizer/stream_synthesizer.py b/bolna/synthesizer/stream_synthesizer.py
+index 2fef40f0..9459b17d 100644
+--- a/bolna/synthesizer/stream_synthesizer.py
++++ b/bolna/synthesizer/stream_synthesizer.py
+@@ -439,32 +439,35 @@ class StreamSynthesizer(BaseSynthesizer):
+         self.conversation_ended = True
+         logger.info(f"Cleaning up {self.provider_name} synthesizer tasks")
+ 
+-        if self.sender_task:
+-            try:
++        try:
++            if self.sender_task:
+                 self.sender_task.cancel()
+-                await self.sender_task
+-            except asyncio.CancelledError:
+-                logger.info(f"{self.provider_name} sender task cancelled during cleanup.")
+-                # Always stamp cancellation — even if sequence_id is None the event is useful
+-                _t = self.task_manager_instance
+-                _cancelled_at = round(time.time() * 1000 - _t.conversation_start_init_ts, 2) if _t is not None else None
+-                self._upsert_turn_latency(
+-                    {
+-                        "turn_id": self.current_turn_id,
+-                        "sequence_id": self.current_sequence_id,
+-                        "tts_start_ms": self.current_tts_start_ms,
+-                        "cancelled_at_ms": _cancelled_at,
+-                        "message_category": self.current_message_category,
+-                    }
+-                )
+-            except Exception as e:
+-                logger.warning(f"Error cancelling {self.provider_name} sender task: {e}")
+-
+-        ws = self.websocket
+-        if ws:
+-            try:
+-                await ws.close()
+-            except Exception as e:
+-                logger.error(f"Error closing {self.provider_name} WebSocket: {e}")
+-        self.websocket = None
+-        logger.info(f"{self.provider_name} WebSocket connection closed.")
++                # wait() does not raise the task's own cancellation, so a CancelledError here is cleanup's own
++                await asyncio.wait([self.sender_task])
++                if self.sender_task.cancelled():
++                    logger.info(f"{self.provider_name} sender task cancelled during cleanup.")
++                    # Always stamp cancellation — even if sequence_id is None the event is useful
++                    _t = self.task_manager_instance
++                    _cancelled_at = (
++                        round(time.time() * 1000 - _t.conversation_start_init_ts, 2) if _t is not None else None
++                    )
++                    self._upsert_turn_latency(
++                        {
++                            "turn_id": self.current_turn_id,
++                            "sequence_id": self.current_sequence_id,
++                            "tts_start_ms": self.current_tts_start_ms,
++                            "cancelled_at_ms": _cancelled_at,
++                            "message_category": self.current_message_category,
++                        }
++                    )
++                elif e := self.sender_task.exception():
++                    logger.warning(f"Error cancelling {self.provider_name} sender task: {e}")
++        finally:
++            ws = self.websocket
++            if ws:
++                try:
++                    await ws.close()
++                except Exception as e:
++                    logger.error(f"Error closing {self.provider_name} WebSocket: {e}")
++            self.websocket = None
++            logger.info(f"{self.provider_name} WebSocket connection closed.")

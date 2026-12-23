@@ -1,0 +1,26 @@
+diff --git a/bolna/synthesizer/synthesizer_pool.py b/bolna/synthesizer/synthesizer_pool.py
+index d8a1b24a..29d58a0c 100644
+--- a/bolna/synthesizer/synthesizer_pool.py
++++ b/bolna/synthesizer/synthesizer_pool.py
+@@ -461,7 +461,9 @@ class SynthesizerPool:
+             try:
+                 await self._gen_task
+             except asyncio.CancelledError:
+-                pass
++                current = asyncio.current_task()
++                if current is not None and current.cancelling() > 0:
++                    raise
+ 
+         # Cancel monitor tasks
+         for label, task in list(self._monitor_tasks.items()):
+@@ -470,7 +472,9 @@ class SynthesizerPool:
+                 try:
+                     await task
+                 except asyncio.CancelledError:
+-                    pass
++                    current = asyncio.current_task()
++                    if current is not None and current.cancelling() > 0:
++                        raise
+             logger.info(f"SynthesizerPool: monitor cancelled for '{label}'")
+ 
+         # Cleanup each synthesizer
