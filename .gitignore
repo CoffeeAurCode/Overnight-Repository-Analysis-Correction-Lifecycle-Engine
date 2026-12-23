@@ -28,6 +28,8 @@ runs/*
 !runs/20261223-075524Z-1zf4/
 runs/*/*
 !runs/*/report.html
+runs/20261223-071530Z-6wal/report.html
+runs/20261223-075524Z-1zf4/report.html
 !runs/*/report.md
 !runs/*/events.jsonl
 !runs/*/attempts/

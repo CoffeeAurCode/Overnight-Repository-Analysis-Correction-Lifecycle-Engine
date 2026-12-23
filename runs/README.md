@@ -19,7 +19,7 @@ The 54 pull requests from the first four runs and two short ones in between were
 
 ## What is in each folder
 
-- `report.html`, `report.md`: the morning report. Download `report.html` and open it in a browser; GitHub only shows its source. Both were written again from the original records with the current design, with local folder names shortened.
+- `report.html`, `report.md`: the morning report. Download `report.html` and open it in a browser; GitHub only shows its source. The last two runs have only `report.md`, with the same content. In the first four runs, both were written again from the original records with the current design, with local folder names shortened.
 - `events.jsonl`: the evidence log, exactly as it was written. Check it with `node bin/oracle.mjs verify-log runs/<run>/events.jsonl`.
 - `attempts/<issue>/a<n>/`: the change each attempt made (`repair.patch`) and, when it became a pull request, its description (`pr-body.md`).
 
