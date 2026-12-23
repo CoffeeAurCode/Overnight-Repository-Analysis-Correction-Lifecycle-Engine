@@ -17,7 +17,7 @@ npm-debug.log*
 .omega/
 
 # O.R.A.C.L.E run output stays local (clones, environments, coverage, logs). Only the chosen runs
-# below are published, and only their reports, evidence log, patches and PR texts.
+# below are published, and only their report.md, evidence log, patches and PR texts. report.html stays local.
 runs/*
 !runs/README.md
 !runs/20261220-211739Z-sny0/
@@ -27,9 +27,6 @@ runs/*
 !runs/20261223-071530Z-6wal/
 !runs/20261223-075524Z-1zf4/
 runs/*/*
-!runs/*/report.html
-runs/20261223-071530Z-6wal/report.html
-runs/20261223-075524Z-1zf4/report.html
 !runs/*/report.md
 !runs/*/events.jsonl
 !runs/*/attempts/
