@@ -28,6 +28,7 @@ runs/*
 !runs/20261223-075524Z-1zf4/
 runs/*/*
 !runs/*/report.md
+!runs/*/README.md
 !runs/*/events.jsonl
 !runs/*/attempts/
 runs/*/attempts/*/*/*

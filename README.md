@@ -10,6 +10,22 @@ SonarQube finds the issues, [Omega](https://github.com/future-agi/omega) runs th
 
 <p align="center"><img src="docs/images/screen-morning-report.png" alt="The morning report: Morning. I fixed 44 problems while you slept." width="100%"><br><em>The morning report after a real run of 6 hours and 17 minutes: 44 pull requests to review, 11 problems left for a person. <a href="runs/">All real runs, with their logs</a></em></p>
 
+**Quick links:** [what the agents do](#what-the-agents-do) · [how to run it](#setup) · [the 6-hour unattended run, with timestamps](runs/20261223-075524Z-1zf4/) · [the pull-the-plug run](runs/20261223-071530Z-6wal/report.md) · [AI tools used](#ai-tools-used)
+
+## What the agents do
+
+| Agent | What it does | Runs on |
+|---|---|---|
+| **Scout** | Looks at one SonarQube issue and the code around it: safe to fix, or should a person look? | Groq |
+| **Planner** | Plans what to change, where, and what must stay the same. | Groq |
+| **Engineer** | Turns the plan into a work order for Tirion. | Groq |
+| **Tirion** | Makes the code change in its own copy of the code. | your own model provider |
+| **Verifier** | Reads the finished fix after the tests and the scan. It can say no, or send a failed fix back to the Planner. | Claude or Groq |
+
+The Scout, Planner, Engineer and Verifier are [Omega](https://github.com/future-agi/omega) agents, and they hand work to each other through Omega's own handoffs. Tirion is Sonar's coding agent. Tests, a fresh SonarQube scan and a fixed policy decide whether a fix is accepted, never the agent that wrote it. [More about the team](#the-agent-team)
+
+**To run them:** `npm install`, put your keys in `.env`, copy and fill in the config, then `node bin/oracle.mjs doctor` to check everything and `node bin/oracle.mjs run` to start. The steps are in [Setup](#setup) and [Run it](#run-it).
+
 ## How a run works
 
 <img src="docs/images/mascot-debugging.png" alt="The mug mascot inspecting a bug with a magnifying glass" width="100" align="right">
@@ -114,6 +130,8 @@ You need:
 | GitHub CLI, signed in | opens PRs; `gh auth setup-git` lets git push | `gh auth status` |
 | Tirion, signed in to a provider | makes the code changes | `tirion --version` |
 | SonarQube Cloud organization and token | finds and verifies issues | |
+| Groq API key (free) | the Scout, Planner and Engineer, and the Verifier if you do not use Claude | |
+| Claude Code, signed in (optional) | a stronger Verifier | `claude --version` |
 
 The target repo must be public, have a SonarQube Cloud project, and have a test command that can write a JUnit XML report.
 
@@ -134,6 +152,7 @@ npm install
 ```bash
 cp .env.example .env
 # set SONAR_TOKEN=... (and SONAR_ORGANIZATION if you leave it out of the config)
+# set GROQ_API_KEY=... for the agent team
 ```
 
 **Configuration** goes in `oracle.config.json`, also git-ignored:
@@ -248,7 +267,17 @@ src/observe/          live status, console lines, metrics
 npm run check
 ```
 
-That runs a type check, then 47 tests with Node's built-in test runner. They include full runs in a stand-in world (real git, stand-in SonarQube, Tirion, test suite and GitHub), a run that picks up a bug pushed partway through, the SIGKILL-and-resume test, and real Tirion result files captured from the CLI (`test/fixtures/`). They need no network access and no tokens.
+That runs a type check, then 217 tests with Node's built-in test runner. They include full runs in a stand-in world (real git, stand-in SonarQube, Tirion, test suite and GitHub), a run that picks up a bug pushed partway through, the SIGKILL-and-resume test, and real Tirion result files captured from the CLI (`test/fixtures/`). They need no network access and no tokens.
+
+## AI tools used
+
+| Tool | What it was used for |
+|---|---|
+| **Tirion** (Sonar) | Built the agent team, its live view in the dashboard, the Verifier, the readable report and the fixes for this project's own SonarQube issues. Its commits carry `Co-Authored-By: Tirion`. While O.R.A.C.L.E runs, it makes every code change. |
+| **Claude Code** (Anthropic) | Built the first version of the pipeline, crash recovery, and the first dashboard and report. After that it wrote Tirion's instructions, reviewed and tested its work, reviewed the pull requests of the published runs, and helped with this README and the videos. |
+| **Omega** (Future AGI) | The framework that runs the agents, their handoffs and the durable steps. |
+| **Claude Sonnet** (Anthropic) | The model behind Tirion in our runs, and behind the Verifier. |
+| **GPT-OSS 20B, GPT-OSS 120B and Qwen 3.8 27B** (on Groq) | The models behind the Scout, the Planner and the Engineer. |
 
 ## License
 

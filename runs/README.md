@@ -9,7 +9,7 @@ Six real runs of O.R.A.C.L.E on [a fork of bolna](https://github.com/CoffeeAurCo
 | [`20261221-184612Z-leo9`](20261221-184612Z-leo9/report.md) | 7 h 00 min | 20 | 0 | 0 | After verification was rebuilt to work on the Free plan: 20 pull requests, no newly failing tests. |
 | [`20261223-011137Z-hj33`](20261223-011137Z-hj33/report.md) | 4 h 08 min | 29 | 1 | 10 | The first long run with the agent team (Scout, Planner, Engineer, Verifier). It handled all 40 problems in 3 h 44 min, then waited for new commits and was stopped by hand. |
 | [`20261223-071530Z-6wal`](20261223-071530Z-6wal/report.md) | 33 min | 2 | 0 | 0 | A short run that was paused once and killed once on purpose. It went on both times without repeating finished steps. |
-| [`20261223-075524Z-1zf4`](20261223-075524Z-1zf4/report.md) | 6 h 17 min | 44 | 0 | 11 | Six hours in one process, without any interaction. A review by Claude found 41 pull requests right, two right with a catch (#78, #93) and one only half a fix (#58). The planning agents were missing for 25 tries, because Groq's free limit was used up. |
+| [`20261223-075524Z-1zf4`](20261223-075524Z-1zf4/) | 6 h 17 min | 44 | 0 | 11 | Six hours in one process, without any interaction ([timeline](20261223-075524Z-1zf4/README.md), [report](20261223-075524Z-1zf4/report.md)). A review by Claude found 41 pull requests right, two right with a catch (#78, #93) and one only half a fix (#58). The planning agents were missing for 25 tries, because Groq's free limit was used up. |
 
 **Passing every check did not make all 20 right.** A review afterwards found three that handle task cancellation wrongly (#4, #12, #13) and one that is only half a fix (#14).
 
