@@ -179,6 +179,8 @@ export class NightFeed {
   /** The team's rows for the fix that is going on. It exists only once the log has shown an agent start: an old log, or a team that is switched off, has none. */
   private board: TeamBoard | undefined;
   private teamSeen = false;
+  /** The team steps (`issue#attempt:step`) in which the log shows an agent started or the team could not answer. Only those may say the team was asked. */
+  private readonly teamAsked = new Set<string>();
   private baselineRuns = 1;
   private repo = "your repo";
   private checking = false;
@@ -202,9 +204,16 @@ export class NightFeed {
     return item;
   }
 
+  /** Whether a finished step may be called done: a team step only when an agent really started, or the team said it could not answer, for this fix. */
+  private happened(step: string): boolean {
+    if (step !== "triage" && step !== "review") return true;
+    return Boolean(this.attempt && this.teamAsked.has(`${this.attempt.key}#${this.attempt.n}:${step}`));
+  }
+
   /** Finished steps a resumed run will not repeat. */
   private kept(item: FeedItem, steps: unknown): void {
     for (const step of Array.isArray(steps) ? steps.map(String) : []) {
+      if (!this.happened(step)) continue;
       const text = STEP_TEXT[step]?.[1] ?? QUIET_STEP[step];
       if (text) item.lines.push({ tone: "ok", text, note: KEPT, step, ...(STEP_TEXT[step] ? {} : { detail: true }) });
     }
@@ -455,6 +464,7 @@ export class NightFeed {
       }
       return undefined;
     };
+    if (type === "agent.started" || type === "agent.unavailable") this.teamAsked.add(`${str(d.issue)}#${num(d.attempt)}:${str(d.step)}`);
     switch (type) {
       case "agent.started":
         this.teamSeen = true;
@@ -542,7 +552,7 @@ export class NightFeed {
     if (line) {
       delete line.progress;
       Object.assign(line, { tone: "dim", text: STEP_TEXT[step]![1], note: time });
-    } else item.lines.push({ tone: "dim", text: QUIET_STEP[step] ?? step, note: time, detail: true, step });
+    } else if (this.happened(step)) item.lines.push({ tone: "dim", text: QUIET_STEP[step] ?? step, note: time, detail: true, step });
   }
 
   /** The recorded result of a step, known once its epoch ends: now a verdict can be stated. */

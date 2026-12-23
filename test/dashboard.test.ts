@@ -542,6 +542,55 @@ test("the mug's pose follows the real state: each agent at work, Tirion, the tes
   assert.equal(drawings.size, 7);
 });
 
+test("the team is only said to have been asked when an agent started or it said it could not answer", () => {
+  const asked = /Asked the agent team/;
+  const step = (ev: ReturnType<typeof setup>["ev"], issue: string, name: string, over: Record<string, unknown> = {}) => {
+    ev("step.started", { scope: "attempt", issue, attempt: 1, step: name });
+    ev("step.finished", { scope: "attempt", issue, attempt: 1, step: name, ok: true, durationMs: 10, ...over });
+  };
+  // Team off, or a rework order that was inherited: no agent started, so the steps leave no line.
+  const off = setup();
+  off.ev("queue.ranked", { queued: [{ key: "A" }, { key: "B" }, { key: "C" }, { key: "D" }], deferred: 0 });
+  off.ev("attempt.started", { issue: "A", attempt: 1 });
+  step(off.ev, "A", "triage");
+  step(off.ev, "A", "review");
+  assert.doesNotMatch(text(off.feed, 120, 60, true), asked);
+  // An agent started: the line is there; the review of the same fix asked nobody and says nothing.
+  off.ev("attempt.started", { issue: "B", attempt: 1 });
+  off.ev("step.started", { scope: "attempt", issue: "B", attempt: 1, step: "triage" });
+  off.ev("agent.started", { step: "triage", issue: "B", attempt: 1, agent: "scout", model: "groq:a" });
+  off.ev("step.finished", { scope: "attempt", issue: "B", attempt: 1, step: "triage", ok: true, durationMs: 10 });
+  step(off.ev, "B", "review");
+  const b = text(off.feed, 120, 60, true);
+  assert.match(b, /Asked the agent team for a work order/);
+  assert.doesNotMatch(b, /second opinion/);
+  // Unavailable counts as asked.
+  off.ev("attempt.started", { issue: "C", attempt: 1 });
+  off.ev("step.started", { scope: "attempt", issue: "C", attempt: 1, step: "review" });
+  off.ev("agent.unavailable", { step: "review", issue: "C", attempt: 1, reason: "all resting" });
+  off.ev("step.finished", { scope: "attempt", issue: "C", attempt: 1, step: "review", ok: true, durationMs: 10 });
+  assert.match(text(off.feed, 120, 60, true), /Asked the agent team for a second opinion/);
+  // A failed team step is still shown.
+  off.ev("attempt.started", { issue: "D", attempt: 1 });
+  step(off.ev, "D", "triage", { ok: false, error: "boom" });
+  assert.match(text(off.feed, 120, 60, true), /Failed: Asked the agent team for a work order {2}boom/);
+
+  // A resumed fix: the kept lines follow the same rule, per issue and attempt.
+  const back = setup();
+  back.ev("queue.ranked", { queued: [{ key: "A" }, { key: "B" }], deferred: 0 });
+  back.ev("attempt.started", { issue: "A", attempt: 1 });
+  back.ev("agent.started", { step: "triage", issue: "A", attempt: 1, agent: "scout", model: "groq:a" });
+  back.ev("run.resumed", { how: "crash", pausedAt: new Date(START).toISOString(), pausedForSeconds: 60, deadline: "2026-12-21T04:00:00.000Z" });
+  back.ev("attempt.resumed", { issue: "A", attempt: 1, alreadyDone: ["worktree", "triage", "review"] });
+  const resumedA = back.feed.items.at(-1)!.lines.map((l) => l.text);
+  assert.ok(resumedA.includes("Asked the agent team for a work order"), "A's Scout really started");
+  assert.ok(!resumedA.some((t) => /second opinion/.test(t)), "A's review never started anyone");
+  back.ev("attempt.resumed", { issue: "B", attempt: 1, alreadyDone: ["worktree", "triage"] });
+  const resumedB = back.feed.items.at(-1)!.lines.map((l) => l.text);
+  assert.deepEqual(resumedB.filter((t) => /agent team/.test(t)), [], "B was never asked, so its resumed list does not claim it");
+  assert.ok(resumedB.includes("Made a separate workspace"), "other kept steps are untouched");
+});
+
 test("text from repos and tools cannot control the terminal", () => {
   assert.equal(clean("a\x1b[2Jb\x1b]0;title\x07c\r\nd\u202ee"), "abcde");
   const { feed, ev } = setup();
