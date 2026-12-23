@@ -3,6 +3,7 @@
 // new one over the same worktree, and an old repair would go on spending model quota.
 
 import { spawnSync } from "node:child_process";
+import { POWERSHELL, PS, TASKKILL } from "./system.ts";
 
 export interface ProcessInfo {
   pid: number;
@@ -12,15 +13,20 @@ export interface ProcessInfo {
 export function listProcesses(): ProcessInfo[] {
   if (process.platform === "win32") {
     const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object CommandLine | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }";
-    return parse(spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 32e6 }).stdout);
+    return parseProcesses(spawnSync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 32e6 }).stdout);
   }
-  return parse(spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8", timeout: 30_000, maxBuffer: 32e6 }).stdout);
+  return parseProcesses(spawnSync(PS, ["-eo", "pid=,args="], { encoding: "utf8", timeout: 30_000, maxBuffer: 32e6 }).stdout);
 }
 
-function parse(text: string | null): ProcessInfo[] {
+/** Reads lines of "<pid> <command line>"; other lines are skipped. */
+export function parseProcesses(text: string | null): ProcessInfo[] {
   return (text ?? "").split(/\r?\n/).flatMap((line) => {
-    const m = /^\s*(\d+)\s+(.+)$/.exec(line);
-    return m ? [{ pid: Number(m[1]), command: m[2]! }] : [];
+    const head = /^\s*(\d+)(?=\s)/.exec(line);
+    if (!head) return [];
+    const rest = line.slice(head[0].length);
+    // A command of nothing but white space keeps its last character.
+    const command = rest.trimStart() || rest.slice(1).slice(-1);
+    return command && !/[\r\u2028\u2029]/.test(command) ? [{ pid: Number(head[1]), command }] : [];
   });
 }
 
@@ -37,7 +43,7 @@ export function orphansOf(runId: string, processes: readonly ProcessInfo[]): Pro
 }
 
 export function endProcessTree(pid: number): void {
-  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+  if (process.platform === "win32") spawnSync(TASKKILL, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
   else
     try {
       process.kill(pid, "SIGKILL");

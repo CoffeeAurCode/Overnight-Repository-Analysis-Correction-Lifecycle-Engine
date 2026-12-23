@@ -79,9 +79,11 @@ const QUALITY_WEIGHT: Record<string, number> = { SECURITY: 1.3, RELIABILITY: 1.2
 export function effortMinutes(effort: string | undefined): number {
   if (!effort) return 0;
   let total = 0;
-  for (const [, amount, unit] of effort.matchAll(/(\d+)\s*(d|h|min)/g)) {
-    const n = Number(amount);
-    total += unit === "d" ? n * 8 * 60 : unit === "h" ? n * 60 : n;
+  // One piece at a time, so it stays linear: a number counts only when a unit follows it.
+  let n: number | undefined;
+  for (const [piece] of effort.matchAll(/\d+|min|[dh]|\S/g)) {
+    if (n !== undefined && (piece === "d" || piece === "h" || piece === "min")) total += piece === "d" ? n * 8 * 60 : piece === "h" ? n * 60 : n;
+    n = /^\d/.test(piece) ? Number(piece) : undefined;
   }
   return total;
 }
@@ -116,7 +118,7 @@ export function prioritise(
       continue;
     }
     if (impacts.length === 0) continue; // outside the configured software qualities
-    const worst = impacts.reduce((a, b) => (severityRank(b.severity) > severityRank(a.severity) ? b : a));
+    const worst = impacts.reduce((a, b) => (severityRank(b.severity) > severityRank(a.severity) ? b : a), impacts[0]!);
     if (severityRank(worst.severity) < minRank) continue; // below the configured severity floor
     // Repairing it again would only repeat a pull request that is still waiting for a person.
     const open = withPullRequest.get(issue.key);
@@ -151,7 +153,7 @@ export function prioritise(
     let impact = SEVERITY_WEIGHT[worst.severity]! * Math.max(...impacts.map((i) => QUALITY_WEIGHT[i.softwareQuality] ?? 1));
     // New code first: an issue SonarQube dates to a recent commit is most likely a fresh regression,
     // the cheapest moment to fix it.
-    const created = issue.creationDate ? Date.parse(issue.creationDate) : NaN;
+    const created = issue.creationDate ? Date.parse(issue.creationDate) : Number.NaN;
     if (sel.newCodeDays > 0 && !Number.isNaN(created) && now.getTime() - created <= sel.newCodeDays * 86_400_000) {
       impact *= sel.newCodeBoost;
       notes.push(`new code: introduced ${issue.creationDate!.slice(0, 16).replace("T", " ")} UTC (impact ×${sel.newCodeBoost})`);

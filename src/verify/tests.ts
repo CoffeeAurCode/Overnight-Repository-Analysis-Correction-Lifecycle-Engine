@@ -9,6 +9,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import type { FileCoverage } from "../pipeline/prioritise.ts";
 import { run } from "../util/proc.ts";
+import { byCodeUnit } from "../util/text.ts";
 
 export interface TestRun {
   configured: boolean;
@@ -81,7 +82,7 @@ export function parseJUnit(xml: string): { total: number; passed: number; skippe
     if (/<(failure|error)\b/.test(body)) failing.push(id);
     else if (/<skipped\b/.test(body)) skipped += 1;
   }
-  return { total, passed: total - failing.length - skipped, skipped, failing: [...new Set(failing)].sort(), ids: [...new Set(ids)].sort() };
+  return { total, passed: total - failing.length - skipped, skipped, failing: [...new Set(failing)].sort(byCodeUnit), ids: [...new Set(ids)].sort(byCodeUnit) };
 }
 
 /** Line coverage per repo-relative file from a Cobertura XML report (pytest-cov, coverage.py, istanbul ...). */

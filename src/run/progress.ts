@@ -89,7 +89,7 @@ export function progressOf(runDir: string, active: ActiveStep, now: Date, fileOf
     if (file) during.file = file;
   }
   const dir = active.issue ? join(runDir, "attempts", active.issue, `a${active.attempt ?? 1}`) : join(runDir, "baselines", active.epoch ?? "");
-  const percentIn = (text: string) => Number([...text.matchAll(/\[\s*(\d{1,3})%\]/g)].at(-1)?.[1] ?? NaN);
+  const percentIn = (text: string) => Number([...text.matchAll(/\[\s*(\d{1,3})%\]/g)].at(-1)?.[1] ?? Number.NaN);
   if (active.step === "tests" || active.step === "baseline-tests") {
     let round = 1;
     if (active.step === "baseline-tests") while (existsSync(join(dir, `baseline-${round + 1}-tests.log`))) round += 1;

@@ -128,14 +128,16 @@ export function waitHint(error: unknown): number | undefined {
     let raw: unknown;
     if (headers && typeof (headers as { get?: unknown }).get === "function") raw = (headers as { get(name: string): unknown }).get("retry-after");
     else if (headers && typeof headers === "object") raw = (headers as Record<string, unknown>)["retry-after"];
-    const seconds = typeof raw === "string" || typeof raw === "number" ? Number(raw) : NaN;
+    const seconds = typeof raw === "string" || typeof raw === "number" ? Number(raw) : Number.NaN;
     if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
   }
   const text = error instanceof Error ? error.message : String(error);
   const match = /(?:try again|retry)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)(?![a-z])\s*)+)/i.exec(text);
   if (!match) return undefined;
   let total = 0;
-  for (const [, amount, unit] of match[1]!.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h)(?![a-z])/gi)) total += Number(amount) * UNIT_MS[unit!.toLowerCase()]!;
+  // The phrase above is only numbers each followed by its unit, so the pieces come in pairs.
+  const pieces = match[1]!.match(/\d+(?:\.\d+)?|ms|[smh]/gi)!;
+  for (let i = 0; i < pieces.length; i += 2) total += Number(pieces[i]) * UNIT_MS[pieces[i + 1]!.toLowerCase()]!;
   return Math.ceil(total);
 }
 

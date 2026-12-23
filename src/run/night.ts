@@ -51,6 +51,7 @@ import type { TirionRunSummary } from "../repair/tirion.ts";
 import { componentPath, ruleGuidance, type SonarIssue, type SonarRule } from "../sonar/client.ts";
 import type { ScanResult } from "../sonar/scanner.ts";
 import { isObject, toJson, type JsonValue } from "../util/json.ts";
+import { byCodeUnit } from "../util/text.ts";
 import { checkDiff } from "../verify/scope.ts";
 import { compareIssueSets } from "../verify/sonar-diff.ts";
 import { newlyFailing, type TestRun } from "../verify/tests.ts";
@@ -322,7 +323,7 @@ export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTask
         }
         const first = runs[0]!;
         const ran = runs.filter((r) => r.ran);
-        const union = [...new Set(ran.flatMap((r) => r.failing))].sort();
+        const union = [...new Set(ran.flatMap((r) => r.failing))].sort(byCodeUnit);
         const flaky = union.filter((id) => !ran.every((r) => r.failing.includes(id)));
         const tests: BaselineTests = {
           configured: first.configured,
@@ -331,7 +332,7 @@ export async function pinBaseline(run: RunContext, journal: FileOmegaDurableTask
           total: first.total,
           failing: union,
           flaky,
-          ids: [...new Set(ran.flatMap((r) => r.ids))].sort(),
+          ids: [...new Set(ran.flatMap((r) => r.ids))].sort(byCodeUnit),
           ...(first.error ? { error: first.error } : {}),
           ...(first.coverage ? { coverage: [...first.coverage.entries()].map(([file, c]) => [file, c.lineRate] as [string, number]) } : {})
         };

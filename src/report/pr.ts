@@ -8,6 +8,7 @@ import type { RepairTask } from "../pipeline/plan.ts";
 import type { TirionRunSummary } from "../repair/tirion.ts";
 import type { Baseline } from "../run/night.ts";
 import type { AttemptRecord, IssueRecord, RunState, TeamReview, TeamTriage } from "../run/state.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 import { teamNotes } from "./team.ts";
 
 export function renderPrBody(input: {
@@ -26,7 +27,7 @@ export function renderPrBody(input: {
   sonarHost: string;
 }): string {
   const { run, baseline, item, task, attempt, tier, tirion, evidence, decision } = input;
-  const host = input.sonarHost.replace(/\/+$/, "");
+  const host = trimTrailingSlashes(input.sonarHost);
   const lines: string[] = [];
   // The wording of this first line is read back by `pullRequestsByIssue` (pipeline/prioritise.ts) to tell which
   // issue an open pull request belongs to; change one only together with the other.

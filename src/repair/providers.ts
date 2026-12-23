@@ -78,15 +78,18 @@ const UNIT_MS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 } as const;
 export function reportedResetMs(text: string | undefined): number | undefined {
   const match = text?.match(/\bresets?\s+in\s+((?:\d+[dhms](?![a-z0-9])\s*)+)/i);
   if (!match) return undefined;
-  const parts = [...match[1]!.matchAll(/(\d+)([dhms])/gi)];
+  // The phrase above is only numbers each followed by its unit, so the pieces come in pairs.
+  const pieces = match[1]!.match(/\d+|[dhms]/gi)!;
   const order = "dhms";
   let last = -1;
   let total = 0;
-  for (const [, amount, unit] of parts) {
-    const at = order.indexOf(unit!.toLowerCase());
+  for (let i = 0; i < pieces.length; i += 2) {
+    const amount = pieces[i];
+    const unit = pieces[i + 1]!.toLowerCase();
+    const at = order.indexOf(unit);
     if (at <= last) return undefined;
     last = at;
-    total += Number(amount) * UNIT_MS[unit!.toLowerCase() as keyof typeof UNIT_MS];
+    total += Number(amount) * UNIT_MS[unit as keyof typeof UNIT_MS];
   }
   if (!Number.isFinite(total) || total <= 0 || total > MAX_REPORTED_RESET_MS) return undefined;
   return total;

@@ -22,11 +22,26 @@ const MAX_STEPS = 12;
 const MAX_LIST_ITEM = 500;
 const MAX_APPROACH = 1200;
 
+const FENCE = "```";
+
+/** What stands inside each pair of code fences, without a `json` label. Plain searches, so linear. */
+function fencedBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  for (let open = text.indexOf(FENCE); open >= 0; ) {
+    const close = text.indexOf(FENCE, open + FENCE.length);
+    if (close < 0) break;
+    const body = text.slice(open + FENCE.length, close);
+    blocks.push((body.slice(0, 4).toLowerCase() === "json" ? body.slice(4) : body).trim());
+    open = text.indexOf(FENCE, close + FENCE.length);
+  }
+  return blocks;
+}
+
 /** The JSON object in an answer: bare, inside a code fence, or the outermost braces of some prose. */
 export function extractJson(content: string): unknown {
   const text = content.trim();
   const candidates: string[] = [text];
-  for (const fence of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) candidates.push(fence[1]!.trim());
+  candidates.push(...fencedBlocks(text));
   const first = text.indexOf("{");
   const last = text.lastIndexOf("}");
   if (first >= 0 && last > first) candidates.push(text.slice(first, last + 1));
@@ -74,11 +89,20 @@ function fileList(value: unknown, errors: string[]): string[] {
   return names.slice(0, 50);
 }
 
+const QUOTES = "`'\"";
+
+/** `text` without the quotes and backticks at its ends. Loops, so linear. */
+function unquote(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && QUOTES.includes(text[start]!)) start++;
+  while (end > start && QUOTES.includes(text[end - 1]!)) end--;
+  return text.slice(start, end);
+}
+
 /** Paths as the plan writes them: no `./`, no backslashes, no quotes or backticks around them. */
 export function normalisePath(path: string): string {
-  return path
-    .trim()
-    .replace(/^[`'"]+|[`'"]+$/g, "")
+  return unquote(path.trim())
     .replace(/\\/g, "/")
     .replace(/^(\.\/)+/, "");
 }

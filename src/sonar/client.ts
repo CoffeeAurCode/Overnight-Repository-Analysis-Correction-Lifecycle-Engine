@@ -1,6 +1,8 @@
 // Read-only SonarQube Web API client (v1). O.R.A.C.L.E reads issues, rules and analysis results;
 // it never transitions issues or changes gates. Those are human decisions.
 
+import { trimTrailingSlashes } from "../util/text.ts";
+
 export interface TextRange {
   startLine: number;
   endLine: number;
@@ -101,7 +103,7 @@ export class SonarClient {
   }
 
   get hostUrl(): string {
-    return this.options.hostUrl.replace(/\/+$/, "");
+    return trimTrailingSlashes(this.options.hostUrl);
   }
 
   async get<T>(path: string, params: Record<string, string | number | boolean | undefined>): Promise<T> {
@@ -232,9 +234,24 @@ export class SonarClient {
   }
 }
 
+/** Removes `<...>` tags (never the empty `<>`). Plain searches, because the pattern takes quadratic time. */
+function stripTags(text: string): string {
+  let out = "";
+  let copied = 0;
+  for (let open = text.indexOf("<"); open >= 0; ) {
+    const close = text.indexOf(">", open + 1);
+    if (close < 0) break;
+    if (close > open + 1) {
+      out += text.slice(copied, open);
+      copied = close + 1;
+    }
+    open = text.indexOf("<", close + 1);
+  }
+  return out + text.slice(copied);
+}
+
 export function unhtml(text: string): string {
-  return text
-    .replace(/<[^>]+>/g, "")
+  return stripTags(text)
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')

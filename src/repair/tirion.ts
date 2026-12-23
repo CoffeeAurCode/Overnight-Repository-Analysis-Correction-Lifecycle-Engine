@@ -94,7 +94,7 @@ export function classifyTirion(exitCode: number | null, result: Record<string, u
   if (exitCode === 0 && (classification === undefined || classification === "success")) return { outcome: "success" };
   // Refused before any model request with a setup message (unsupported flag for the provider,
   // unknown model, not signed in): the tier is misconfigured, the repair itself never started.
-  if (result?.model_steps === 0 && error && /^cli:|not supported|unknown (?:model|provider)|not configured|not signed in|sign in|no credentials/i.test(error)) {
+  if (result?.model_steps === 0 && error && /(?:^cli:)|(?:not supported|unknown (?:model|provider)|not configured|not signed in|sign in|no credentials)/i.test(error)) {
     return withDetail("config_error");
   }
   if (classification === "structured_output_invalid") return withDetail("invalid_output");

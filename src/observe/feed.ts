@@ -77,12 +77,61 @@ type Data = Record<string, unknown>;
 const str = (v: unknown) => (v === undefined || v === null ? "" : String(v));
 const num = (v: unknown) => Number(v) || 0;
 
+const BEL = 0x07;
+const TAB = 0x09;
+const ESC = 0x1b;
+/** Control characters, zero-width characters and bidirectional marks. */
+const UNSAFE: readonly (readonly [number, number])[] = [[0x00, 0x1f], [0x7f, 0x9f], [0x200b, 0x200f], [0x202a, 0x202e], [0x2066, 0x2069]];
+const within = (code: number, from: number, to: number) => code >= from && code <= to;
+
+/**
+ * Where the escape sequence that starts at `at` ends, or `at` when none does. Two kinds are known:
+ * CSI (`ESC [`: colours, cursor moves), only when complete, and OSC (`ESC ]`: window title), which
+ * runs to BEL, to `ESC \`, or else to the next ESC or the end of the text.
+ */
+function escapeEnd(text: string, at: number): number {
+  if (text.charCodeAt(at) !== ESC) return at;
+  let end = at + 2;
+  if (text[at + 1] === "[") {
+    while (end < text.length && "0123456789;?".includes(text[end]!)) end++;
+    while (within(text.charCodeAt(end), 0x20, 0x2f)) end++;
+    return within(text.charCodeAt(end), 0x40, 0x7e) ? end + 1 : at;
+  }
+  if (text[at + 1] !== "]") return at;
+  while (end < text.length && text.charCodeAt(end) !== BEL && text.charCodeAt(end) !== ESC) end++;
+  if (text.charCodeAt(end) === BEL) return end + 1;
+  return text.charCodeAt(end) === ESC && text[end + 1] === "\\" ? end + 2 : end;
+}
+
 /** Text from tools, tests and repos goes to a terminal: drop escape sequences and control characters. */
 export function clean(text: string): string {
-  return text
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
-    .replace(/\t/g, "  ")
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+  let out = "";
+  for (let at = 0; at < text.length; ) {
+    const end = escapeEnd(text, at);
+    if (end > at) {
+      at = end;
+      continue;
+    }
+    const code = text.charCodeAt(at);
+    if (code === TAB) out += "  ";
+    else if (!UNSAFE.some(([from, to]) => within(code, from, to))) out += text[at];
+    at++;
+  }
+  return out;
+}
+
+/** What a SonarQube scanner log line says after its tag, without the trailing `| time=...`. */
+export function scannerSaid(line: string): string | undefined {
+  const tag = /(?:ScannerEngine|Bootstrapper):/.exec(line);
+  if (!tag) return undefined;
+  const rest = line.slice(tag.index + tag[0].length);
+  const said = rest.trim();
+  if (/[\r\n\u2028\u2029]/.test(said)) return undefined;
+  if (!said) return rest.slice(-1) || undefined;
+  const trailer = /\|\s*time=/g;
+  trailer.lastIndex = 1; // a message that itself starts with the bar is kept
+  const cut = trailer.exec(said)?.index;
+  return cut === undefined ? said : said.slice(0, cut).trimEnd();
 }
 
 export function took(ms: number): string {
@@ -706,7 +755,7 @@ export class NightFeed {
             if (active.step === "baseline-tests" && this.baselineRuns > 1) line.note = `round ${file + 1} of ${this.baselineRuns}`;
           }
         } else {
-          const said = /(?:ScannerEngine|Bootstrapper):\s*(.+?)(?:\s*\|\s*time=.*)?$/.exec(text)?.[1];
+          const said = scannerSaid(text);
           if (said) line.note = clean(said).slice(0, 90);
         }
       }
