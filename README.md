@@ -95,7 +95,7 @@ To see it, pull the plug: close the terminal, or kill the `node` process, while 
 
 `Ctrl+P` uses the same mechanism on purpose. The log and the report record every pause and crash: when it happened, for how long, and what was going on. That time does not count towards `run.durationHours`.
 
-<p align="center"><img src="docs/images/screen-resume-after-kill.png" alt="The dashboard after a restart: finished steps are marked already done, not repeating it" width="100%"><br><em>Less than half a minute after the process was killed in the middle of an edit. Finished steps are not repeated, and Tirion goes on in the same session.</em></p>
+<p align="center"><img src="docs/images/screen-resume-after-kill.png" alt="The dashboard after a restart: finished steps are marked already done, not repeating it" width="100%"><br><em>Less than half a minute after the process was killed in the middle of a fix. Finished steps are not repeated, and Tirion goes on in the same session.</em></p>
 
 ### A flaky test can't sink a repair
 
