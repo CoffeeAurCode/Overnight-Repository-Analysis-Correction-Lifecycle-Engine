@@ -1,0 +1,103 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..7ce09bdd 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -10211,6 +10211,7 @@ class TaskManager(BaseManager):
+                     # torn down before it ever got going, which is indistinguishable from a
+                     # clean finish in the log otherwise.
+                     logger.info(f"Conversation tasks cancelled | pending={sum(1 for t in tasks if not t.done())}")
++                    raise
+                 except Exception as e:
+                     if not isinstance(e, BolnaComponentError):
+                         logger.error(f"Error: {e}")
+@@ -10237,49 +10238,49 @@ class TaskManager(BaseManager):
+                             run_id=self.run_id,
+                         )
+                     self._error_logged = True
++                finally:
+ 
+-                _stored_err = self._component_error
+-                if _stored_err is not None:
+-                    self._component_error = None
+-                    err_cls = _stored_err["cls"]
+-                    if issubclass(err_cls, BolnaComponentError):
+-                        raise err_cls(
+-                            _stored_err["message"], provider=_stored_err["provider"], model=_stored_err["model"]
+-                        )
+-                    else:
++                    _stored_err = self._component_error
++                    if _stored_err is not None:
++                        self._component_error = None
++                        err_cls = _stored_err["cls"]
++                        if issubclass(err_cls, BolnaComponentError):
++                            raise err_cls(
++                                _stored_err["message"], provider=_stored_err["provider"], model=_stored_err["model"]
++                            )
+                         raise Exception(_stored_err["message"])
+-                for attr, cls, provider in [
+-                    ("synthesizer_task", SynthesizerError, getattr(self, "synthesizer_provider", None)),
+-                    (
+-                        "transcriber_task",
+-                        TranscriberError,
+-                        # An s2s task stores transcriber as an explicit None, so the key is
+-                        # present and a default on .get() never fires.
+-                        (self.task_config.get("tools_config", {}).get("transcriber") or {}).get("provider"),
+-                    ),
+-                ]:
+-                    task = getattr(self, attr, None)
+-                    if task and task.done() and not task.cancelled():
+-                        exc = task.exception()
+-                        if exc is not None:
+-                            raise cls(str(exc), provider=provider)
+-
+-                # _listen_transcriber can exit (transcriber idle-closes) while a hangup
+-                # goodbye is still playing in llm_task; let it drain before trimming.
+-                if self.hangup_triggered and not self.conversation_ended:
+-                    await self.wait_for_current_message()
+-
+-                has_pending_marks = len(self.mark_event_meta_data.mark_event_meta_data) > 0
+-                has_response_heard = bool(self.tools["input"].response_heard_by_user)
+-                if has_pending_marks or has_response_heard:
+-                    await self.sync_history(
+-                        self.mark_event_meta_data.mark_event_meta_data.items(),
+-                        time.time(),
+-                        extend_with_playback_estimate=True,
+-                    )
+-                self.tools["input"].reset_response_heard_by_user()
+-                logger.info("Conversation completed")
+-                self.conversation_ended = True
++                    for attr, cls, provider in [
++                        ("synthesizer_task", SynthesizerError, getattr(self, "synthesizer_provider", None)),
++                        (
++                            "transcriber_task",
++                            TranscriberError,
++                            # An s2s task stores transcriber as an explicit None, so the key is
++                            # present and a default on .get() never fires.
++                            (self.task_config.get("tools_config", {}).get("transcriber") or {}).get("provider"),
++                        ),
++                    ]:
++                        task = getattr(self, attr, None)
++                        if task and task.done() and not task.cancelled():
++                            exc = task.exception()
++                            if exc is not None:
++                                raise cls(str(exc), provider=provider)
++
++                    # _listen_transcriber can exit (transcriber idle-closes) while a hangup
++                    # goodbye is still playing in llm_task; let it drain before trimming.
++                    if self.hangup_triggered and not self.conversation_ended:
++                        await self.wait_for_current_message()
++
++                    has_pending_marks = len(self.mark_event_meta_data.mark_event_meta_data) > 0
++                    has_response_heard = bool(self.tools["input"].response_heard_by_user)
++                    if has_pending_marks or has_response_heard:
++                        await self.sync_history(
++                            self.mark_event_meta_data.mark_event_meta_data.items(),
++                            time.time(),
++                            extend_with_playback_estimate=True,
++                        )
++                    self.tools["input"].reset_response_heard_by_user()
++                    logger.info("Conversation completed")
++                    self.conversation_ended = True
+             else:
+                 # Run agent followup tasks
+                 try:

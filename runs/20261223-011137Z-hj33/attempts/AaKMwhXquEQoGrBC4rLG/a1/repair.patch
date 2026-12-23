@@ -1,0 +1,17 @@
+diff --git a/bolna/transcriber/transcriber_pool.py b/bolna/transcriber/transcriber_pool.py
+index f636e43f..6d605f37 100644
+--- a/bolna/transcriber/transcriber_pool.py
++++ b/bolna/transcriber/transcriber_pool.py
+@@ -918,11 +918,7 @@ class TranscriberPool:
+         """Clean up all transcribers, cancel pool tasks, and stop LID tap."""
+         for task_name, task in [("router", self._router_task), ("keepalive", self._keepalive_task)]:
+             if task and not task.done():
+-                task.cancel()
+-                try:
+-                    await task
+-                except asyncio.CancelledError:
+-                    pass
++                await process_task_cancellation(task, f"transcriber pool {task_name}")
+                 logger.info(f"TranscriberPool: {task_name} task cancelled")
+         # The listener has exited by now, so nothing reads what a forwarder would still pass on.
+         for task in self.output_forwarder_tasks:

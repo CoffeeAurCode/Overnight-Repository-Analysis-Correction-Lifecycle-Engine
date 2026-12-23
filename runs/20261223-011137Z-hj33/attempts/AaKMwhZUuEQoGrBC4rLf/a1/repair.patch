@@ -1,0 +1,12 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..a58622cd 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -10295,6 +10295,7 @@ class TaskManager(BaseManager):
+         except asyncio.CancelledError as e:
+             traceback.print_exc()
+             logger.info(f"Websocket got cancelled {self.task_id}")
++            raise
+ 
+         except Exception as e:
+             # Cancel all tasks on error

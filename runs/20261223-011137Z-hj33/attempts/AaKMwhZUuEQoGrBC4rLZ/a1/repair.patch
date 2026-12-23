@@ -1,0 +1,82 @@
+diff --git a/_s7497_check.py b/_s7497_check.py
+new file mode 100644
+index 00000000..2d3cbe17
+--- /dev/null
++++ b/_s7497_check.py
+@@ -0,0 +1,55 @@
++import asyncio
++from unittest.mock import MagicMock
++
++from bolna.agent_manager.task_manager import TaskManager
++
++
++def make(run):
++    tm = MagicMock()
++    tm._run_llm_task = run
++    tm.task_config = {"tools_config": {"output": {}}}
++    tm._TaskManager__get_updated_meta_info = lambda m: m
++    tm.tools = {"output": MagicMock()}
++    return tm
++
++
++async def slow(_):
++    await asyncio.sleep(10)
++
++
++async def boom(_):
++    raise ValueError("boom")
++
++
++async def main():
++    # barge-in: only the LLM task is cancelled -> returns normally
++    tm = make(slow)
++    outer = asyncio.create_task(TaskManager._generate_proactive(tm))
++    await asyncio.sleep(0.01)
++    tm.llm_task.cancel()
++    assert await outer is None
++    print("barge-in ok")
++
++    # caller cancelled -> propagates, LLM task cancelled too
++    tm = make(slow)
++    outer = asyncio.create_task(TaskManager._generate_proactive(tm))
++    await asyncio.sleep(0.01)
++    outer.cancel()
++    try:
++        await outer
++    except asyncio.CancelledError:
++        assert tm.llm_task.cancelled()
++        print("outer cancel ok")
++    else:
++        raise AssertionError("cancellation swallowed")
++
++    # errors still surface
++    try:
++        await TaskManager._generate_proactive(make(boom))
++    except ValueError:
++        print("error ok")
++    else:
++        raise AssertionError("error swallowed")
++
++
++asyncio.run(main())
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..6758f7d6 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -3805,11 +3805,13 @@ class TaskManager(BaseManager):
+         self.response_in_pipeline = True
+         task = asyncio.create_task(self._run_llm_task(create_ws_data_packet("", meta_info)))
+         self.llm_task = task
+-        try:
+-            await task
+-        except asyncio.CancelledError:
++        # gather reports a barge-in cancelling the LLM task as a result, so it can't stop the event
++        # listener, while cancellation of the caller still cancels the task and propagates.
++        await asyncio.gather(task, return_exceptions=True)
++        if task.cancelled():
+             logger.info("Proactive generation cancelled by interruption")
+             return
++        task.result()
+ 
+     async def __process_end_of_conversation(self):
+         if self._end_of_conversation_in_progress or self.conversation_ended:

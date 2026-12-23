@@ -1,0 +1,19 @@
+diff --git a/bolna/helpers/rag_service_client.py b/bolna/helpers/rag_service_client.py
+index cd9b5887..732d605b 100644
+--- a/bolna/helpers/rag_service_client.py
++++ b/bolna/helpers/rag_service_client.py
+@@ -83,9 +83,12 @@ class RAGServiceClient:
+         """
+         await self._ensure_session()
+ 
++        session = self.session
++        if session is None:
++            self.logger.error("Health check failed: session is not initialized")
++            return {"status": "error", "error": "session is not initialized"}
++
+         try:
+-            session = self.session
+-            assert session is not None
+             async with session.get(f"{self.base_url}/") as response:
+                 if response.status == 200:
+                     return await response.json()

@@ -1,0 +1,20 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..799d1ae3 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -1257,9 +1257,12 @@ async def process_task_cancellation(asyncio_task, task_name):
+     if asyncio_task is not None:
+         try:
+             asyncio_task.cancel()
+-            await asyncio_task
+-        except asyncio.CancelledError:
+-            logger.info(f"{task_name} has been successfully cancelled.")
++            # wait() does not raise the task's outcome, so a CancelledError here is the caller's own and propagates.
++            await asyncio.wait([asyncio_task])
++            if asyncio_task.cancelled():
++                logger.info(f"{task_name} has been successfully cancelled.")
++            elif (error := asyncio_task.exception()) is not None:
++                logger.warning(f"Error cancelling {task_name}: {error}")
+         except Exception as e:
+             logger.warning(f"Error cancelling {task_name}: {e}")
+ 

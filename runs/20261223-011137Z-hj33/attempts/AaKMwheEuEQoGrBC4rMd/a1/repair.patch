@@ -1,0 +1,23 @@
+diff --git a/bolna/lid/soniox.py b/bolna/lid/soniox.py
+index c666bf58..039ee13c 100644
+--- a/bolna/lid/soniox.py
++++ b/bolna/lid/soniox.py
+@@ -43,6 +43,7 @@ class SonioxLID(LIDBackend):
+             self._input_sr = int(config.get("sampling_rate", 16000))
+         self.set_input_audio_format(self._audio_format, self._input_sr)
+         self._pending = self._empty_pending()
++        self._signal_tasks: set = set()  # strong refs so on_language tasks aren't GC'd mid-run
+ 
+     @staticmethod
+     def _empty_pending() -> dict:
+@@ -92,7 +93,9 @@ class SonioxLID(LIDBackend):
+         self.segments_received += 1
+         self._accumulate(text, lang, audio_s, prob=prob)
+         if self.on_language is not None and lang:
+-            asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
++            task = asyncio.create_task(self.on_language(lang, None))  # legacy per-segment signal
++            self._signal_tasks.add(task)
++            task.add_done_callback(self._signal_tasks.discard)
+ 
+     def _handle_message(self, data: dict):
+         if data.get("error_code") is not None:

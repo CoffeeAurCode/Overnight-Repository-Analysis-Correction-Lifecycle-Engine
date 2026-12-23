@@ -1,0 +1,36 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..e70936f1 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -1,6 +1,7 @@
+ from datetime import datetime
+ from functools import lru_cache
+ from typing import Union, Optional
++from zoneinfo import ZoneInfo, available_timezones
+ import json
+ import asyncio
+ import time
+@@ -579,6 +580,12 @@ def format_messages(messages, use_system_prompt=False, include_tools=False):
+     return formatted_string
+ 
+ 
++@lru_cache
++def _zone_info(name):
++    """ZoneInfo for a timezone name, matched case-insensitively."""
++    return ZoneInfo(next((key for key in available_timezones() if key.lower() == name.lower()), name))
++
++
+ def enrich_context_with_time_variables(context_data, timezone):
+     """Inject time variables into context_data['recipient_data']
+     so users can reference {current_date}, {current_time}, etc. in prompts
+@@ -586,9 +593,7 @@ def enrich_context_with_time_variables(context_data, timezone):
+     if context_data is None:
+         return
+     if isinstance(timezone, str):
+-        import pytz
+-
+-        timezone = pytz.timezone(timezone)
++        timezone = _zone_info(timezone)
+     now = datetime.now(timezone)
+     recipient_data = context_data.setdefault("recipient_data", {})
+     if isinstance(recipient_data, dict):

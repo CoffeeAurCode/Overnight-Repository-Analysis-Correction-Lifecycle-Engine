@@ -1,0 +1,12 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..62324b86 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -10193,6 +10193,7 @@ class TaskManager(BaseManager):
+                         except asyncio.CancelledError as e:
+                             logger.error(f"Synth task got cancelled {e}")
+                             traceback.print_exc()
++                            raise
+ 
+                     self.output_task = asyncio.create_task(self.__process_output_loop())
+                     if streams_pipeline(self.turn_based_conversation, self.enforce_streaming):

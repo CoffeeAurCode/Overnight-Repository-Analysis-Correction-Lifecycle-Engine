@@ -1,0 +1,17 @@
+diff --git a/bolna/helpers/rag_service_client.py b/bolna/helpers/rag_service_client.py
+index cd9b5887..1d7adfd1 100644
+--- a/bolna/helpers/rag_service_client.py
++++ b/bolna/helpers/rag_service_client.py
+@@ -106,10 +106,10 @@ class RAGServiceClient:
+             Dict containing collection health status
+         """
+         await self._ensure_session()
++        session = self.session
++        assert session is not None
+ 
+         try:
+-            session = self.session
+-            assert session is not None
+             async with session.get(f"{self.base_url}/collections/{collection_id}/health") as response:
+                 return await response.json()
+         except Exception as e:

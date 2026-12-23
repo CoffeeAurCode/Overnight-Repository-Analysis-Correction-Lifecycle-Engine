@@ -1,0 +1,13 @@
+diff --git a/bolna/lid/soniox.py b/bolna/lid/soniox.py
+index c666bf58..622cfe9f 100644
+--- a/bolna/lid/soniox.py
++++ b/bolna/lid/soniox.py
+@@ -165,7 +165,7 @@ class SonioxLID(LIDBackend):
+                 except Exception as e:
+                     logger.error(f"SonioxLID receiver parse error: {e}")
+         except asyncio.CancelledError:
+-            return
++            raise
+         except Exception as e:
+             logger.error(f"SonioxLID receiver error: {e}")
+         # Graceful close and errors both reach here — reconnect so the detector isn't left mute.

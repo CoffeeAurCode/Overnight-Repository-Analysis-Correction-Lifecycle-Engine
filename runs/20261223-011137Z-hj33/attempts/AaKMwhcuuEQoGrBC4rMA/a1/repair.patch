@@ -1,0 +1,15 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..0b80c674 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -619,8 +619,8 @@ async def get_prompt_responses(assistant_id, local=False):
+     if local:
+         logger.info("Loading up the conversation details from the local file")
+         try:
+-            with open(filepath, "r") as json_file:
+-                data = json.load(json_file)
++            async with aiofiles.open(filepath, "r") as json_file:
++                data = json.loads(await json_file.read())
+         except Exception as e:
+             logger.error(f"Could not load up the dataset {e}")
+     else:

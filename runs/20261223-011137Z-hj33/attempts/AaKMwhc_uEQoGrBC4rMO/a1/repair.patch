@@ -1,0 +1,13 @@
+diff --git a/bolna/llms/openai_llm.py b/bolna/llms/openai_llm.py
+index 52deb516..5ae83973 100644
+--- a/bolna/llms/openai_llm.py
++++ b/bolna/llms/openai_llm.py
+@@ -812,7 +812,7 @@ class OpenAiLLM(OpenAICompatibleLLM):
+             if isinstance(e, WSConnectError):
+                 # A socket that cannot open now is not retried each turn; HTTP serves the rest of the call.
+                 transport, self._ws_transport = self._ws_transport, None
+-                asyncio.ensure_future(transport.disconnect())
++                await transport.disconnect()
+             async for chunk in self._generate_stream_responses(
+                 messages, synthesize, request_json, meta_info, tool_choice, tools
+             ):

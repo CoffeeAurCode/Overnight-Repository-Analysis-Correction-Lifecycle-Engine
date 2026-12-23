@@ -1,0 +1,24 @@
+diff --git a/bolna/helpers/utils.py b/bolna/helpers/utils.py
+index 487e1bb5..b0a6c3c5 100644
+--- a/bolna/helpers/utils.py
++++ b/bolna/helpers/utils.py
+@@ -46,6 +46,8 @@ RECORDING_BUCKET_URL = os.getenv("RECORDING_BUCKET_URL")
+ _LOG_DIR = "./logs"
+ os.makedirs(_LOG_DIR, exist_ok=True)
+ _log_header_written = set()
++# Strong references so pending log writes are not garbage collected mid-flight.
++_log_tasks = set()
+ 
+ 
+ class DictWithMissing(dict):
+@@ -1250,7 +1252,9 @@ def convert_to_request_log(
+     if latency is not None:
+         log["latency"] = latency
+     log["engine"] = engine
+-    asyncio.create_task(write_request_logs(log, run_id))
++    task = asyncio.create_task(write_request_logs(log, run_id))
++    _log_tasks.add(task)
++    task.add_done_callback(_log_tasks.discard)
+ 
+ 
+ async def process_task_cancellation(asyncio_task, task_name):

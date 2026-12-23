@@ -1,0 +1,62 @@
+diff --git a/bolna/transcriber/soniox_transcriber.py b/bolna/transcriber/soniox_transcriber.py
+index 11c06f93..6592b9af 100644
+--- a/bolna/transcriber/soniox_transcriber.py
++++ b/bolna/transcriber/soniox_transcriber.py
+@@ -597,31 +597,35 @@ class SonioxTranscriber(BaseTranscriber):
+         """Cancel tasks and close the websocket; clear accumulated per-call data."""
+         logger.info("Cleaning up Soniox transcriber resources")
+         self.connection_on = False
+-        for task_name, task in [
+-            ("sender_task", getattr(self, "sender_task", None)),
+-            ("transcription_task", getattr(self, "transcription_task", None)),
+-            ("utterance_timeout_task", getattr(self, "utterance_timeout_task", None)),
+-        ]:
+-            if task is not None and not task.done():
+-                task.cancel()
+-                try:
+-                    await task
+-                except asyncio.CancelledError:
++        tasks = {
++            task_name: task
++            for task_name in ("sender_task", "transcription_task", "utterance_timeout_task")
++            if (task := getattr(self, task_name, None)) is not None and not task.done()
++        }
++        for task in tasks.values():
++            task.cancel()
++
++        try:
++            # wait() does not raise the tasks' own CancelledError, so one raised here is cleanup's and propagates.
++            if tasks:
++                await asyncio.wait(tasks.values())
++            for task_name, task in tasks.items():
++                if task.cancelled():
+                     logger.info(f"Soniox {task_name} cancelled")
++                elif task.exception() is not None:
++                    logger.warning(f"Error cancelling Soniox {task_name}: {task.exception()}")
++        finally:
++            if self.websocket_connection is not None:
++                try:
++                    await self.websocket_connection.close()
+                 except Exception as e:
+-                    logger.warning(f"Error cancelling Soniox {task_name}: {e}")
+-
+-        if self.websocket_connection is not None:
+-            try:
+-                await self.websocket_connection.close()
+-            except Exception as e:
+-                logger.error(f"Error closing Soniox websocket: {e}")
+-            finally:
+-                self.websocket_connection = None
+-                self.connection_authenticated = False
++                    logger.error(f"Error closing Soniox websocket: {e}")
++                finally:
++                    self.websocket_connection = None
++                    self.connection_authenticated = False
+ 
+-        self.reset_audio_frame_state()
+-        self.current_turn_interim_details = []
++            self.reset_audio_frame_state()
++            self.current_turn_interim_details = []
+ 
+     async def run(self):
+         try:

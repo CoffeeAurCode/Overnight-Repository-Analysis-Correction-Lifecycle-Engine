@@ -1,0 +1,24 @@
+diff --git a/bolna/llms/openai_llm.py b/bolna/llms/openai_llm.py
+index 52deb516..b5965ec1 100644
+--- a/bolna/llms/openai_llm.py
++++ b/bolna/llms/openai_llm.py
+@@ -73,6 +73,8 @@ class OpenAIWSConnection:
+     OPEN_TIMEOUT_SECS = 3
+     TERMINAL_EVENTS = ResponseStreamEvent.terminal_events()
+     RESPONSE_TERMINAL_EVENTS = ResponseStreamEvent.response_terminal_events()
++    # Strong references to in-flight socket closes; the event loop only keeps weak ones.
++    _close_tasks: set = set()
+ 
+     def __init__(self, api_key: str, url: str):
+         self._api_key = api_key
+@@ -179,7 +181,9 @@ class OpenAIWSConnection:
+         ws, self._ws = self._ws, None
+         self._needs_reset = False
+         if ws is not None:
+-            asyncio.ensure_future(self._close_quietly(ws))
++            task = asyncio.ensure_future(self._close_quietly(ws))
++            self._close_tasks.add(task)
++            task.add_done_callback(self._close_tasks.discard)
+         if prewarm:
+             self.start_connect()
+ 

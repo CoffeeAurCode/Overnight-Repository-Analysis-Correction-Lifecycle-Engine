@@ -1,0 +1,17 @@
+diff --git a/bolna/lid/base.py b/bolna/lid/base.py
+index 89d27d58..6dbed238 100644
+--- a/bolna/lid/base.py
++++ b/bolna/lid/base.py
+@@ -165,10 +165,8 @@ class LIDBackend:
+         self._stopping = True
+         if self._reconnect_task and not self._reconnect_task.done():
+             self._reconnect_task.cancel()
+-            try:
+-                await self._reconnect_task
+-            except asyncio.CancelledError:
+-                pass
++            # asyncio.wait doesn't raise the child's CancelledError; our own cancellation still propagates
++            await asyncio.wait([self._reconnect_task])
+         try:
+             self._queue.put_nowait(None)
+         except asyncio.QueueFull:

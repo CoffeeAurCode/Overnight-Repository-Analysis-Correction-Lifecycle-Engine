@@ -1,0 +1,16 @@
+diff --git a/bolna/output_handlers/telephony_providers/sip_trunk.py b/bolna/output_handlers/telephony_providers/sip_trunk.py
+index 0c882250..cc3ecf23 100644
+--- a/bolna/output_handlers/telephony_providers/sip_trunk.py
++++ b/bolna/output_handlers/telephony_providers/sip_trunk.py
+@@ -172,10 +172,7 @@ class SipTrunkOutputHandler(TelephonyOutputHandler):
+ 
+     async def _settle_and_finish(self, generation: int, delay: float):
+         """Wait for estimated playback to complete, then clear playback state."""
+-        try:
+-            await asyncio.sleep(delay)
+-        except asyncio.CancelledError:
+-            return
++        await asyncio.sleep(delay)
+         if self._closed or generation != self._flush_generation:
+             return
+         self._settle_task = None

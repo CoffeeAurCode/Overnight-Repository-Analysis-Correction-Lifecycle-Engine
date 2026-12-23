@@ -1,0 +1,13 @@
+diff --git a/bolna/agent_manager/task_manager.py b/bolna/agent_manager/task_manager.py
+index f945b1c7..b99f4583 100644
+--- a/bolna/agent_manager/task_manager.py
++++ b/bolna/agent_manager/task_manager.py
+@@ -3738,7 +3738,7 @@ class TaskManager(BaseManager):
+ 
+             except asyncio.CancelledError:
+                 logger.info("Event listener cancelled")
+-                break
++                raise
+             except Exception as e:
+                 logger.error(f"Error in event listener: {e}")
+                 traceback.print_exc()

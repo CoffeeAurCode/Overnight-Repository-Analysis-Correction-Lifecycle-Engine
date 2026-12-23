@@ -1,0 +1,12 @@
+diff --git a/bolna/synthesizer/maya_synthesizer.py b/bolna/synthesizer/maya_synthesizer.py
+index f0ed8acf..f16cbac1 100644
+--- a/bolna/synthesizer/maya_synthesizer.py
++++ b/bolna/synthesizer/maya_synthesizer.py
+@@ -252,6 +252,7 @@ class MayaSynthesizer(StreamSynthesizer):
+ 
+         except asyncio.CancelledError:
+             logger.info("Maya sender task was cancelled.")
++            raise
+         except Exception as e:
+             logger.error(f"Unexpected error in Maya sender: {e}")
+ 

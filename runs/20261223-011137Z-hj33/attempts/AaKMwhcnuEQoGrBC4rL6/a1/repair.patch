@@ -1,0 +1,24 @@
+diff --git a/bolna/agent_types/graph_agent.py b/bolna/agent_types/graph_agent.py
+index 67e98e66..176080c5 100644
+--- a/bolna/agent_types/graph_agent.py
++++ b/bolna/agent_types/graph_agent.py
+@@ -78,6 +78,8 @@ AGENT_PROVIDER_BOUND_KWARGS = (
+ load_dotenv()
+ logger = configure_logger(__name__)
+ 
++_pending_close_tasks = set()
++
+ _DETERMINISTIC_REASONING_PREFIX = "deterministic:"
+ _ROUTER_REASONING_PREFIX = f"{_DETERMINISTIC_REASONING_PREFIX}router:"
+ _OUTRANKING_INTENTS_TRACE = "intent edges ranked above it checked first"
+@@ -393,7 +395,9 @@ class GraphAgent(BaseAgent):
+         try:
+             result = close()
+             if asyncio.iscoroutine(result):
+-                asyncio.create_task(result)
++                task = asyncio.create_task(result)
++                _pending_close_tasks.add(task)
++                task.add_done_callback(_pending_close_tasks.discard)
+         except Exception as e:
+             logger.error(f"Error closing conversation LLM override {label}: {e}")
+ 
