@@ -2,30 +2,32 @@
 // can be killed (or can pause itself) in the middle of that step: "repair" (Tirion), "baseline-scan"
 // (setup, after the tests), "round-2" (the second baseline test run), or "verify" (the scan that
 // checks a finished repair), or "team" (the planning team, after its first agent started). With a second argument "pause" it is paused there.
+// Arguments: <name of a folder in the temporary folder> [mode] [pause]. A name, never a path.
 import { appendFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { startRun } from "../../src/run/driver.ts";
-import { ORDER, traceOf } from "./team.ts";
-import { createRepo, makeWorld, worldConfig } from "./world.ts";
+import { join } from "node:path";
 
 function refuse(why: string): never {
   console.error(`crash-child: ${why}`);
   process.exit(2);
 }
 
-/** This process writes and deletes files and is killed mid-step, so it only works inside the temporary folder. */
+/**
+ * This process writes and deletes files and is killed mid-step, so it only works in a folder directly
+ * inside the temporary folder. It takes that folder's name, so no path comes in from outside.
+ */
 function folderInTemp(argument: string | undefined): string {
-  if (!argument) refuse("no folder was given");
-  let folder: string;
+  const name = /^oracle-[A-Za-z0-9-]+$/.exec(argument ?? "")?.[0];
+  if (!name) refuse("the first argument must be the name of an oracle- folder in the temporary folder");
+  // The native form follows links (macOS /var -> /private/var) and expands Windows 8.3 names.
+  const folder = join(realpathSync.native(tmpdir()), name);
+  let real: string;
   try {
-    // The native form follows links (macOS /var -> /private/var) and expands Windows 8.3 names.
-    folder = realpathSync.native(argument);
+    real = realpathSync.native(folder);
   } catch {
     refuse("the folder cannot be resolved");
   }
-  const inside = relative(realpathSync.native(tmpdir()), folder);
-  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) refuse("the folder is not inside the temporary folder");
+  if (real !== folder) refuse("the folder is a link");
   return folder;
 }
 
@@ -34,6 +36,10 @@ const mode = process.argv[3] ?? "repair";
 if (!["repair", "baseline-scan", "round-2", "verify", "team", "triage"].includes(mode)) refuse("unknown mode");
 if (process.argv[4] !== undefined && process.argv[4] !== "pause") refuse('the third argument can only be "pause"');
 const pause = process.argv[4] === "pause";
+// Loaded only now: a refused argument must not cost the memory and seconds the whole pipeline takes.
+const { startRun } = await import("../../src/run/driver.ts");
+const { ORDER, traceOf } = await import("./team.ts");
+const { createRepo, makeWorld, worldConfig } = await import("./world.ts");
 const repo = createRepo(dir);
 const world = makeWorld({});
 let pauseRun: (by: string) => void = () => undefined;

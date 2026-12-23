@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifyLedger } from "../src/evidence/ledger.ts";
@@ -17,9 +17,12 @@ import { createRepo, makeWorld, PROJECT, worldConfig } from "./helpers/world.ts"
 
 const events = (runDir: string) => readFileSync(join(runDir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { type: string; at: string; pid: number; data: Record<string, unknown> });
 
+/** A folder for the child, which takes only its name: it must lie directly in the temporary folder. */
+const childDir = () => mkdtempSync(join(tmpdir(), "oracle-crash-"));
+
 /** Starts a run in a child process, waits for `marker` in its log, kills it with SIGKILL, returns its folder. */
 async function crashAt(dir: string, mode: string, marker: string): Promise<string> {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), dir, mode], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), basename(dir), mode], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
   const runsDir = join(dir, "runs");
@@ -47,7 +50,7 @@ const resume = async (dir: string, runDir: string) => {
 };
 
 test("killed during setup, the run continues the same setup at the interrupted step and repeats nothing before it", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-setup-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "baseline-scan", '"step":"baseline-scan"');
   const { world, state, log } = await resume(dir, runDir);
   assert.equal(world.testRuns.some((r) => r.label.startsWith("baseline")), false, "the finished test runs are not repeated");
@@ -59,7 +62,7 @@ test("killed during setup, the run continues the same setup at the interrupted s
 });
 
 test("killed while a finished repair was being checked, the run checks it again without paying for a new repair", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-verify-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "verify", '"scope":"attempt","step":"verify"');
   const { world, state, log } = await resume(dir, runDir);
   assert.deepEqual(world.calls.tirion.map((c) => c.issue), ["ISSUE-B", "ISSUE-C"], "Tirion is not called again for ISSUE-A");
@@ -70,7 +73,7 @@ test("killed while a finished repair was being checked, the run checks it again 
 });
 
 test("killed after the planning team answered, the resumed run replays the work order and asks the team nothing again", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-triage-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "triage", '"type":"tirion.started"');
   const { ORDER, traceOf } = await import("./helpers/team.ts");
   const world = makeWorld({}, "2026-12-20T23:00:00.000Z");
@@ -94,7 +97,7 @@ test("killed after the planning team answered, the resumed run replays the work 
 });
 
 test("killed in the middle of a team call, the step is asked again after the resume, and the dashboard shows the agent as cut off", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-team-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "team", '"type":"agent.started"');
   const { world, log } = await resume(dir, runDir);
   assert.equal(world.calls.team.prepare.filter((key) => key === "ISSUE-A").length, 1, "the interrupted triage is asked again, like any step that did not finish");
@@ -107,7 +110,7 @@ test("killed in the middle of a team call, the step is asked again after the res
 });
 
 test("a crash between pinning a baseline and building its queue loses no work", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-queue-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "repair", '"type":"tirion.started"');
   const path = join(runDir, "state.json");
   const state = JSON.parse(readFileSync(path, "utf8"));
@@ -132,7 +135,7 @@ test("leftover processes are matched by the run's own folders only", () => {
 
 /** Runs the child until it pauses itself (Ctrl+P) in the middle of a step; returns the run's folder. */
 async function pauseAt(dir: string, mode: string): Promise<string> {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), dir, mode, "pause"], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url)), basename(dir), mode, "pause"], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
   const code = await new Promise((done) => child.once("exit", done));
@@ -141,7 +144,7 @@ async function pauseAt(dir: string, mode: string): Promise<string> {
 }
 
 test("killed mid-repair with SIGKILL, the same attempt goes on in the same Tirion session with its edits kept", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-crash-"));
+  const dir = childDir();
   const runDir = await crashAt(dir, "repair", '"type":"tirion.started"');
   const { world, state, log } = await resume(dir, runDir);
   assert.deepEqual(world.calls.tirion.map((c) => [c.issue, c.resume]), [["ISSUE-A", true], ["ISSUE-B", false], ["ISSUE-C", false]]);
@@ -154,7 +157,7 @@ test("killed mid-repair with SIGKILL, the same attempt goes on in the same Tirio
 });
 
 test("Ctrl+P in the middle of a fix pauses at once, and resume continues that fix; paused time is not working time", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-pause-"));
+  const dir = childDir();
   const runDir = await pauseAt(dir, "repair");
   const before = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
   assert.equal(before.status, "running", "a paused run is not a finished one");
@@ -177,7 +180,7 @@ test("Ctrl+P in the middle of a fix pauses at once, and resume continues that fi
 });
 
 test("paused in the second baseline test round, only that round starts again", { timeout: 180_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "oracle-pause-round-"));
+  const dir = childDir();
   const runDir = await pauseAt(dir, "round-2");
   const { world, state, log } = await resume(dir, runDir);
   assert.deepEqual(world.testRuns.filter((r) => r.label.startsWith("baseline")).map((r) => r.label), ["baseline-2"]);

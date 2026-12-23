@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,34 +105,51 @@ test("linear: clean removes colours, titles, cut-off sequences and bidirectional
 });
 
 const CHILD = fileURLToPath(new URL("./helpers/crash-child.ts", import.meta.url));
-const OUTSIDE = fileURLToPath(new URL(".", import.meta.url));
 
-function refused(why: RegExp, ...args: string[]): void {
-  const result = spawnSync(process.execPath, [CHILD, ...args], { encoding: "utf8", timeout: 30_000 });
-  assert.equal(result.status, 2, result.stderr);
-  assert.match(result.stderr, why);
+/** A temporary folder of the child's own, inside a folder that shows anything written beside it. */
+function guardWorld() {
+  const base = mkdtempSync(join(tmpdir(), "oracle-guard-"));
+  const temp = join(base, "tmp");
+  const inside = join(temp, "oracle-crash-inside");
+  mkdirSync(inside, { recursive: true });
+  const refused = (why: RegExp, ...args: string[]) => {
+    const result = spawnSync(process.execPath, [CHILD, ...args], { encoding: "utf8", timeout: 30_000, env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } });
+    assert.equal(result.status, 2, `${JSON.stringify(args)}: ${result.stderr}`);
+    assert.match(result.stderr, why);
+  };
+  return { base, temp, inside, refused };
 }
 
-test("crash child: a folder outside the temporary folder is refused", { timeout: 120_000 }, () => {
-  const inside = mkdtempSync(join(tmpdir(), "oracle-guard-"));
-  refused(/not inside the temporary folder/, OUTSIDE);
-  refused(/not inside the temporary folder/, tmpdir());
-  refused(/cannot be resolved/, join(inside, "missing"));
-  refused(/no folder was given/);
-  assert.equal(existsSync(join(OUTSIDE, "origin")), false, "nothing was written there");
-  // A folder inside passes the check, in any case on Windows: the refusal is about the next argument.
-  refused(/unknown mode/, process.platform === "win32" ? inside.toUpperCase() : inside, "nonsense");
+test("crash child: only the name of a folder in the temporary folder is accepted", { timeout: 120_000 }, () => {
+  const { base, temp, inside, refused } = guardWorld();
+  const name = /must be the name/;
+  refused(name);
+  refused(name, "");
+  refused(name, "..");
+  refused(name, inside);
+  refused(name, "oracle-crash-inside/..");
+  refused(name, "oracle-crash-inside\\..");
+  refused(name, "oracle-crash-inside\n");
+  refused(name, "other-folder");
+  refused(/cannot be resolved/, "oracle-crash-missing");
+  // The right name passes: the refusal is about the next argument.
+  refused(/unknown mode/, "oracle-crash-inside", "nonsense");
+  assert.deepEqual([readdirSync(base), readdirSync(temp), readdirSync(inside)], [["tmp"], ["oracle-crash-inside"], []], "nothing was written");
 });
 
-test("crash child: a link in the temporary folder that leads outside is refused", { timeout: 60_000 }, (t) => {
-  const link = join(mkdtempSync(join(tmpdir(), "oracle-guard-")), "link");
+test("crash child: a link in the temporary folder is refused", { timeout: 60_000 }, (t) => {
+  const { base, temp, refused } = guardWorld();
+  const outside = join(base, "outside");
+  mkdirSync(outside);
+  const link = join(temp, "oracle-crash-link");
   try {
-    symlinkSync(OUTSIDE, link, "junction");
+    symlinkSync(outside, link, "junction");
   } catch {
     return t.skip("this system does not allow creating a link");
   }
   try {
-    refused(/not inside the temporary folder/, link);
+    refused(/is a link/, "oracle-crash-link");
+    assert.deepEqual(readdirSync(outside), [], "nothing was written");
   } finally {
     unlinkSync(link); // only the link: a cleaner of the temporary folder must not follow it
   }
